@@ -42,7 +42,7 @@ func testDoctor(t *testing.T, f *fakeTransport, pol policy.Policy) *Doctor {
 
 func find(checks []Check) (Check, bool) {
 	for _, check := range checks {
-		if check.Name == "trust" || check.Name == "auth" || check.Name == "network" || check.Name == "shell" || check.Name == "cache" || check.Name == "zellij" {
+		if check.Name == "trust" || check.Name == "auth" || check.Name == "network" || check.Name == "shell" || check.Name == "cache" || check.Name == "tmux" {
 			return check, true
 		}
 	}
@@ -61,7 +61,7 @@ func findCheck(checks []Check, name string) (Check, bool) {
 
 func TestRemoteSuccess(t *testing.T) {
 	f := &fakeTransport{results: map[string]transport.ExecResult{
-		`command -v zellij >/dev/null 2>&1 && zellij --version`: {Stdout: "zellij 0.44.0\n"},
+		`command -v tmux >/dev/null 2>&1 && tmux -V`: {Stdout: "tmux 3.4\n"},
 	}}
 	d := testDoctor(t, f, policy.Policy{Exec: true})
 	report := d.Run(context.Background(), "h")
@@ -72,25 +72,26 @@ func TestRemoteSuccess(t *testing.T) {
 	for _, check := range report.Checks {
 		names[check.Name] = check.Status
 	}
-	for _, name := range []string{"config", "known_hosts", "host", "policy", "trust", "auth", "shell", "cache", "zellij"} {
+	for _, name := range []string{"config", "known_hosts", "host", "policy", "trust", "auth", "shell", "cache", "tmux"} {
 		if names[name] != StatusOK {
 			t.Fatalf("check %s = %s (%+v)", name, names[name], report.Checks)
 		}
 	}
 }
 
-func TestMissingZellijIsWarningNotFailure(t *testing.T) {
+func TestMissingTmuxIsWarningNotFailure(t *testing.T) {
 	f := &fakeTransport{results: map[string]transport.ExecResult{
-		`command -v zellij >/dev/null 2>&1 && zellij --version`: {ExitCode: 1},
+		`command -v tmux >/dev/null 2>&1 && tmux -V`: {ExitCode: 1},
 	}}
 	report := testDoctor(t, f, policy.Policy{Exec: true}).Run(context.Background(), "h")
 	if report.Failed() {
-		t.Fatalf("missing zellij should warn: %+v", report.Checks)
+		t.Fatalf("missing tmux should warn: %+v", report.Checks)
 	}
-	for _, check := range report.Checks {
-		if check.Name == "zellij" && check.Status != StatusWarn {
-			t.Fatalf("zellij = %s", check.Status)
-		}
+	if check, ok := findCheck(report.Checks, "tmux"); !ok || check.Status != StatusWarn {
+		t.Fatalf("tmux check: %+v", report.Checks)
+	}
+	if _, ok := findCheck(report.Checks, "zellij"); ok {
+		t.Fatalf("zellij checked on a host without shell_backend: %+v", report.Checks)
 	}
 }
 
@@ -298,7 +299,7 @@ func TestCacheCheckTransportFailureClassified(t *testing.T) {
 }
 
 // failureAfterProbeTransport succeeds for the connectivity probe, shell and
-// zellij commands but fails the cache command, isolating the transport
+// backend commands but fails the cache command, isolating the transport
 // failure handling inside cacheCheck.
 type failureAfterProbeTransport struct {
 	transport.Transport
@@ -358,25 +359,25 @@ func TestCacheCheckRunsSingleCommand(t *testing.T) {
 	}
 }
 
-func TestTmuxHostChecksTmuxNotZellij(t *testing.T) {
+func TestZellijHostChecksZellijNotTmux(t *testing.T) {
 	f := &fakeTransport{results: map[string]transport.ExecResult{
-		`command -v tmux >/dev/null 2>&1 && tmux -V`: {Stdout: "tmux 3.4\n"},
+		`command -v zellij >/dev/null 2>&1 && zellij --version`: {Stdout: "zellij 0.44.0\n"},
 	}}
 	known := filepath.Join(t.TempDir(), "known_hosts")
 	if err := os.WriteFile(known, []byte("host ssh-ed25519 AAAA\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d := New(host.New(map[string]host.Host{"h": {Address: "example", Port: 22, User: "u", ShellBackend: "tmux", Policy: policy.Policy{Exec: true}}}), f, known)
+	d := New(host.New(map[string]host.Host{"h": {Address: "example", Port: 22, User: "u", ShellBackend: "zellij", Policy: policy.Policy{Exec: true}}}), f, known)
 	report := d.Run(context.Background(), "h")
-	if check, ok := findCheck(report.Checks, "tmux"); !ok || check.Status != StatusOK || check.Message != "tmux 3.4" {
-		t.Fatalf("tmux check: %+v", report.Checks)
+	if check, ok := findCheck(report.Checks, "zellij"); !ok || check.Status != StatusOK || check.Message != "zellij 0.44.0" {
+		t.Fatalf("zellij check: %+v", report.Checks)
 	}
-	if _, ok := findCheck(report.Checks, "zellij"); ok {
-		t.Fatalf("zellij checked on a tmux host: %+v", report.Checks)
+	if _, ok := findCheck(report.Checks, "tmux"); ok {
+		t.Fatalf("tmux checked on a zellij host: %+v", report.Checks)
 	}
-	f.results = map[string]transport.ExecResult{`command -v tmux >/dev/null 2>&1 && tmux -V`: {ExitCode: 1}}
+	f.results = map[string]transport.ExecResult{`command -v zellij >/dev/null 2>&1 && zellij --version`: {ExitCode: 1}}
 	report = d.Run(context.Background(), "h")
-	if check, ok := findCheck(report.Checks, "tmux"); !ok || check.Status != StatusWarn || report.Failed() {
-		t.Fatalf("missing tmux: %+v", report.Checks)
+	if check, ok := findCheck(report.Checks, "zellij"); !ok || check.Status != StatusWarn || report.Failed() {
+		t.Fatalf("missing zellij: %+v", report.Checks)
 	}
 }

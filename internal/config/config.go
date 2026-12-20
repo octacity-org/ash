@@ -50,7 +50,7 @@ func Parse(data []byte) (Config, error) {
 		switch h.ShellBackend {
 		case "", "zellij", "tmux":
 		default:
-			return c, fmt.Errorf("host %q: shell_backend must be zellij or tmux", name)
+			return c, fmt.Errorf("host %q: shell_backend must be tmux or zellij", name)
 		}
 		h.Name = name
 		c.Hosts[name] = h

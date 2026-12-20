@@ -33,13 +33,13 @@ The host must have `write = true` in the referenced config.
 
 An explicitly configured identity must currently be a readable, unencrypted private key even when an agent is present. For encrypted keys, load the key into your SSH agent and omit `identity` from ASH configuration.
 
-## Persistent Zellij shells
+## Persistent shells
 
-Zellij integration uses a configured remote host with Zellij 0.44 or newer and `exec = true`:
+Persistent-shell integration uses a configured remote host with `exec = true`. `TestZellij` needs Zellij 0.44 or newer; `TestPersistentShellMCPReconnect` uses the host's configured backend (tmux unless `shell_backend = "zellij"`):
 
 ```sh
 ASH_ZELLIJ_HOST=fedora ASH_ZELLIJ_CONFIG="$HOME/.config/ash/config.toml" \
   go test -race -v ./integration ./cmd/ash -run 'TestZellij|TestPersistentShellMCPReconnect'
 ```
 
-The backend test verifies an isolated ASH shell, literal input/output, an adversarial cwd, reconnection, external termination, and cleanup. The MCP test disconnects one ASH subprocess and reconnects through another, verifies a retained shell variable, then checks output and idempotent closure. Each test uses its own random shell ID and cleans up its session. Neither test operates on personal Zellij sessions.
+The backend test verifies an isolated ASH shell, literal input/output, an adversarial cwd, reconnection, external termination, and cleanup. The MCP test disconnects one ASH subprocess and reconnects through another, verifies a retained shell variable, then checks output and idempotent closure. Each test uses its own random shell ID and cleans up its session. Neither test operates on personal tmux or Zellij sessions.

@@ -15,7 +15,8 @@ import (
 )
 
 // TestPersistentShellMCPReconnect verifies two independent ASH processes control
-// the same remote shell. It is opt-in because it creates one remote Zellij session.
+// the same remote shell. It is opt-in because it creates one remote session
+// with the host's shell backend (tmux unless shell_backend says zellij).
 func TestPersistentShellMCPReconnect(t *testing.T) {
 	config := os.Getenv("ASH_ZELLIJ_CONFIG")
 	if config == "" {

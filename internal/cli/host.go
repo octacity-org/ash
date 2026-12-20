@@ -14,10 +14,10 @@ import (
 
 const HostAddUsage = `Usage:
   ash [--config PATH] host add NAME --address ADDRESS --user USER
-      [--port PORT] [--identity PATH] [--shell-backend zellij|tmux]
+      [--port PORT] [--identity PATH] [--shell-backend tmux|zellij]
       [--exec] [--read] [--write]
   ash [--config PATH] host add NAME --ssh-alias ALIAS
-      [--shell-backend zellij|tmux] [--exec] [--read] [--write]
+      [--shell-backend tmux|zellij] [--exec] [--read] [--write]
 
 Adds a minimal deny-by-default host entry to the configuration file.
 Existing hosts or configurations are never overwritten.`
@@ -91,7 +91,7 @@ func HostAdd(args []string, path string, out, errout io.Writer) int {
 				return fail(fmt.Errorf("--shell-backend requires a value"))
 			}
 			if v != "zellij" && v != "tmux" {
-				return fail(fmt.Errorf("--shell-backend must be zellij or tmux"))
+				return fail(fmt.Errorf("--shell-backend must be tmux or zellij"))
 			}
 			h.ShellBackend = v
 		case "--exec":

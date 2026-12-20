@@ -171,20 +171,21 @@ func (d *Doctor) cacheCheck(ctx context.Context, h host.Host) Check {
 	}
 }
 
-// backendCheck verifies the persistent-shell backend the host is configured for.
+// backendCheck verifies the persistent-shell backend the host is configured
+// for. Hosts that do not name one use tmux, the default backend.
 func (d *Doctor) backendCheck(ctx context.Context, h host.Host) Check {
-	if h.ShellBackend == "tmux" {
-		r, err := d.exec(ctx, h, `command -v tmux >/dev/null 2>&1 && tmux -V`)
+	if h.ShellBackend == "zellij" {
+		r, err := d.exec(ctx, h, `command -v zellij >/dev/null 2>&1 && zellij --version`)
 		if err != nil || r.ExitCode != 0 {
-			return Check{Name: "tmux", Status: StatusWarn, Message: "tmux not found", Hint: "install tmux for persistent shells"}
+			return Check{Name: "zellij", Status: StatusWarn, Message: "Zellij not found", Hint: "install Zellij 0.44+ for persistent shells"}
 		}
-		return Check{Name: "tmux", Status: StatusOK, Message: firstLine(r.Stdout)}
+		return Check{Name: "zellij", Status: StatusOK, Message: firstLine(r.Stdout)}
 	}
-	r, err := d.exec(ctx, h, `command -v zellij >/dev/null 2>&1 && zellij --version`)
+	r, err := d.exec(ctx, h, `command -v tmux >/dev/null 2>&1 && tmux -V`)
 	if err != nil || r.ExitCode != 0 {
-		return Check{Name: "zellij", Status: StatusWarn, Message: "Zellij not found", Hint: "install Zellij 0.44+ for persistent shells"}
+		return Check{Name: "tmux", Status: StatusWarn, Message: "tmux not found", Hint: "install tmux for persistent shells"}
 	}
-	return Check{Name: "zellij", Status: StatusOK, Message: firstLine(r.Stdout)}
+	return Check{Name: "tmux", Status: StatusOK, Message: firstLine(r.Stdout)}
 }
 
 func capabilities(h host.Host) string {

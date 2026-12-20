@@ -18,7 +18,7 @@ import (
 const Usage = `Usage:
   ash --version
   ash [--config PATH] hosts
-	ash [--config PATH] host add NAME (--address ADDRESS --user USER [--port N] [--identity PATH] | --ssh-alias ALIAS) [--shell-backend zellij|tmux] [--exec] [--read] [--write]
+	ash [--config PATH] host add NAME (--address ADDRESS --user USER [--port N] [--identity PATH] | --ssh-alias ALIAS) [--shell-backend tmux|zellij] [--exec] [--read] [--write]
 	ash [--config PATH] doctor [HOST] [--json]
 	ash [--config PATH] exec HOST [--stdin|--stream] [--cwd PATH] [--env KEY=VALUE] [--timeout 30s] -- COMMAND...
 	ash [--config PATH] execv HOST [--stdin|--stream] [--cwd PATH] [--env KEY=VALUE] [--timeout 30s] -- PROGRAM ARG...

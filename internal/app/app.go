@@ -89,7 +89,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errout io.Writer
 	defer t.Close()
 	hosts := host.New(c.Hosts)
 	s := service.New(hosts, t)
-	shells := service.NewShellsWithBackends(hosts, zellij.New(t), tmux.New(t)).WithCanonicalizer(t)
+	shells := service.NewShellsWithBackends(hosts, tmux.New(t), zellij.New(t)).WithCanonicalizer(t)
 	if args[0] == "doctor" {
 		return cli.Doctor(ctx, args[1:], doctor.New(hosts, t, filepath.Join(home, ".ssh", "known_hosts")), out, errout)
 	}

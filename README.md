@@ -157,7 +157,7 @@ Command stdout and stderr stay separate, and the CLI returns the remote process 
 
 `host add` appends a minimal, deny-by-default entry to the configuration file. It never overwrites an existing host or an unparseable file; capabilities are granted explicitly with `--exec`, `--read`, and `--write`. Pass `--ssh-alias ALIAS` instead of `--address`/`--user` to reference an OpenSSH alias, and `--shell-backend tmux` to select the tmux backend.
 
-`doctor` validates configuration and SSH trust without connecting when no host is named. For a host it reports configuration, host resolution, policy, known-hosts, host-key trust, authentication, POSIX shell availability, remote cache permissions, and availability of the host's shell backend (Zellij or tmux) as separate checks, each with an actionable hint, and exits non-zero when a check fails. It never prints identity paths, key material, or environment secrets. Pass `--json` for stable structured output.
+`doctor` validates configuration and SSH trust without connecting when no host is named. For a host it reports configuration, host resolution, policy, known-hosts, host-key trust, authentication, POSIX shell availability, remote cache permissions, and availability of the host's shell backend (tmux or Zellij) as separate checks, each with an actionable hint, and exits non-zero when a check fails. It never prints identity paths, key material, or environment secrets. Pass `--json` for stable structured output.
 
 Pass `--stdin` to forward standard input to the remote command, avoiding shell-quoting and command-size limits. Input is bounded at 64 KiB and fails clearly when exceeded. Without `--stdin`, ASH neither reads nor forwards standard input.
 
@@ -173,14 +173,16 @@ Each buffered command output stream is capped at 8 MiB and reports truncation. M
 
 ## Persistent shells
 
-Persistent shells use a per-host backend. Zellij ([headless CLI](https://zellij.dev/documentation/cli-recipes.html), 0.44 or newer) is the default; tmux is selected with `shell_backend = "tmux"` and requires tmux on the remote host.
+Persistent shells use a per-host backend. tmux is the default and requires tmux on the remote host; Zellij ([headless CLI](https://zellij.dev/documentation/cli-recipes.html), 0.44 or newer) is selected with `shell_backend = "zellij"`.
 
 ```toml
 [hosts.example]
 address = "server.example.com"
 user = "remote-user"
-shell_backend = "tmux"
+shell_backend = "zellij"
 ```
+
+Zellij was the default before tmux. ASH lists and controls only shells of the host's current backend, so a host without `shell_backend` that still runs Zellij shells needs `shell_backend = "zellij"` to keep reaching them.
 
 CLI and MCP behavior is backend-independent; backend-specific features are never exposed. Both backends map ASH-generated IDs to a reserved remote namespace (`ash-<id>`) and query the backend for liveness rather than trusting local metadata, so ASH lists and controls only its own sessions. tmux uses a dedicated server socket (`tmux -L ash`), keeping ASH sessions fully separate from the user's personal sessions. Shells are separate from one-shot `exec`: shell variables, working directory, and running commands survive ASH process exits and SSH disconnects. ASH opens short SSH connections to control the backend; it does not keep an SSH session alive.
 
@@ -204,9 +206,9 @@ printf 'pwd\n' | ./ash shell send example "$SHELL_ID"
 
 `wait` blocks until new output arrives, or until a `--until` literal or `--regex` expression appears, and returns the observed output plus the next cursor. `--timeout` must be positive and is capped at five minutes. On timeout the persistent shell stays open; `--json` reports `matched`, `timed_out`, `truncated`, and `resync`. Matching runs against the bounded new output across chunk boundaries. This observes terminal output, not command completion or exit status.
 
-Every shell operation requires the host's existing `exec` capability and the same shell-code permission as `exec` (see `allowed_commands` above). No additional policy flag is introduced. ASH-generated IDs map to reserved remote session names; ASH lists and controls only sessions in that namespace. Liveness is queried from Zellij, with no local session metadata to become stale. Exited sessions are not listed. Closing a shell is idempotent and also removes its ASH-owned backend configuration after an external termination. The namespace is organizational ownership, not isolation from other processes running as the same remote account. Zellij startup settings live in the remote `~/.cache/ash/shells/ID/config.kdl` until the shell is closed; this file is configuration, not a liveness record.
+Every shell operation requires the host's existing `exec` capability and the same shell-code permission as `exec` (see `allowed_commands` above). No additional policy flag is introduced. ASH-generated IDs map to reserved remote session names; ASH lists and controls only sessions in that namespace. Liveness is queried from the backend, with no local session metadata to become stale. Exited sessions are not listed. Closing a shell is idempotent and also removes its ASH-owned backend configuration after an external termination. The namespace is organizational ownership, not isolation from other processes running as the same remote account. With Zellij, startup settings live in the remote `~/.cache/ash/shells/ID/config.kdl` until the shell is closed; this file is configuration, not a liveness record.
 
-Control operations have a 30-second deadline. That deadline limits the control request, not the lifetime of the persistent shell or a command sent to it. Persistence covers ASH/SSH disconnects, not host reboots or termination of Zellij. Treat a canceled or failed send as potentially delivered; do not blindly retry commands with side effects.
+Control operations have a 30-second deadline. That deadline limits the control request, not the lifetime of the persistent shell or a command sent to it. Persistence covers ASH/SSH disconnects, not host reboots or termination of the backend (the tmux server or Zellij). Treat a canceled or failed send as potentially delivered; do not blindly retry commands with side effects.
 
 ## Set up MCP with a coding agent
 
@@ -273,7 +275,7 @@ Capabilities grant access with the remote account's permissions. A bare boolean 
 
 ## Architecture
 
-CLI and MCP call the same service layer. Services resolve hosts, enforce policy, and set deadlines. The transport interface implements execution and file operations; its SSH backend pools verified SSH connections and uses SFTP. Transport code does not make authorization decisions. A separate shell service enforces the same host policy and calls a shell backend interface. The Zellij backend uses the SSH transport for short control commands; CLI and MCP contain no Zellij-specific logic.
+CLI and MCP call the same service layer. Services resolve hosts, enforce policy, and set deadlines. The transport interface implements execution and file operations; its SSH backend pools verified SSH connections and uses SFTP. Transport code does not make authorization decisions. A separate shell service enforces the same host policy and calls a shell backend interface. The tmux and Zellij backends use the SSH transport for short control commands; CLI and MCP contain no backend-specific logic.
 
 ASH excludes full-screen terminal attachment, jobs, synchronization, forwarding, discovery, sudo handling, and HTTP.
 
@@ -286,7 +288,7 @@ go vet ./...
 
 The tests cover configuration, policy, shell escaping, output limits, CLI behavior and the official MCP client/server protocol. Run `ASH_INTEGRATION=1 go test -race ./integration` to exercise a real local OpenSSH daemon. See [integration](integration/README.md) for prerequisites. The daemon fixture is skipped unless explicitly enabled.
 
-Persistent-shell integration requires a trusted host with Zellij 0.44 or newer (the tmux backend is unit-tested against exact command construction; opt-in remote tmux tests can use the same environment):
+Persistent-shell integration requires a trusted configured host. `TestZellij` needs Zellij 0.44 or newer; `TestPersistentShellMCPReconnect` uses the host's configured backend (tmux unless `shell_backend = "zellij"`). The tmux backend is also unit-tested against exact command construction:
 
 ```sh
 ASH_ZELLIJ_HOST=example ASH_ZELLIJ_CONFIG="$HOME/.config/ash/config.toml" \
