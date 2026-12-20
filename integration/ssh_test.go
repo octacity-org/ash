@@ -204,18 +204,37 @@ func TestOpenSSH(t *testing.T) {
 			t.Fatalf("upload %q %v", data, e)
 		}
 	})
+	// OpenSSH keeps an exec channel open until the command's output closes, so
+	// a timeout or cancellation must stop the remote command, not only return.
 	t.Run("timeout", func(t *testing.T) {
-		_, e := tr.Exec(context.Background(), h, transport.ExecRequest{Command: "sleep 10", Timeout: 100 * time.Millisecond})
+		marker := filepath.Join(dir, "survived")
+		started := time.Now()
+		_, e := tr.Exec(context.Background(), h, transport.ExecRequest{Command: "sleep 3; touch " + sshtransport.QuoteShell(marker), Timeout: 100 * time.Millisecond})
 		if !errors.Is(e, transport.ErrTimeout) {
 			t.Fatal(e)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("timed-out exec returned after %v", elapsed)
+		}
+		time.Sleep(4 * time.Second)
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("remote command kept running after the timeout")
+		}
+		r, e := tr.Exec(context.Background(), h, transport.ExecRequest{Command: "echo reused"})
+		if e != nil || r.Stdout != "reused\n" {
+			t.Fatalf("exec after timeout: %+v %v", r, e)
 		}
 	})
 	t.Run("cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(100*time.Millisecond, cancel)
+		started := time.Now()
 		_, e := tr.Exec(ctx, h, transport.ExecRequest{Command: "sleep 10"})
 		if !errors.Is(e, context.Canceled) {
 			t.Fatal(e)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("cancelled exec returned after %v", elapsed)
 		}
 	})
 	t.Run("forward", func(t *testing.T) {

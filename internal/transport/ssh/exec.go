@@ -146,11 +146,7 @@ func (t *Transport) Exec(ctx context.Context, h host.Host, req transport.ExecReq
 	stderr := limitedBuffer{limit: limit}
 	session.Stdout = &stdout
 	session.Stderr = &stderr
-	// Close the channel when the context ends so a stalled stdin write or a
-	// hung remote process cannot keep Run blocked past cancellation.
-	stop := context.AfterFunc(ctx, func() { session.Close() })
-	defer stop()
-	err = session.Run(command)
+	err = runSession(ctx, client, session, command)
 	result.Stdout = stdout.String()
 	result.Stderr = stderr.String()
 	result.StdoutTruncated = stdout.truncated
@@ -198,7 +194,39 @@ func (t *Transport) ExecStream(ctx context.Context, h host.Host, req transport.E
 	if stdio.Stdin != nil {
 		session.Stdin = stdio.Stdin
 	}
-	stop := context.AfterFunc(ctx, func() { session.Close() })
-	defer stop()
-	return exitResult(ctx, result, session.Run(command))
+	return exitResult(ctx, result, runSession(ctx, client, session, command))
+}
+
+// cancelGrace is how long a cancelled command has to exit after SIGTERM before
+// it is sent SIGKILL and its connection is closed.
+const cancelGrace = time.Second
+
+// runSession runs command and stops it when ctx ends first. OpenSSH keeps an
+// exec channel open until the command's output closes, so closing the session
+// alone would wait for the command to finish. The command's process group is
+// sent SIGTERM, then SIGKILL after cancelGrace; the connection is then closed
+// so the call returns even if the server ignores signal requests. A closed
+// connection fails the pool's health check and is not reused.
+func runSession(ctx context.Context, client *gossh.Client, session *gossh.Session, command string) error {
+	if err := session.Start(command); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- session.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	_ = session.Signal(gossh.SIGTERM)
+	grace := time.NewTimer(cancelGrace)
+	defer grace.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-grace.C:
+	}
+	_ = session.Signal(gossh.SIGKILL)
+	_ = client.Close()
+	return <-done
 }
