@@ -32,6 +32,7 @@ type shellWaitInput struct {
 	Until     string `json:"until,omitempty" jsonschema:"Optional literal to wait for. Mutually exclusive with regex."`
 	Regex     string `json:"regex,omitempty" jsonschema:"Optional regular expression to wait for. Mutually exclusive with until."`
 	TimeoutMS int64  `json:"timeout_ms" jsonschema:"Required positive timeout in milliseconds, at most 300000."`
+	Wait      bool   `json:"wait,omitempty" jsonschema:"Optional. When the client supports MCP tasks, the call runs in the background by default and its result arrives when it finishes. Set true to wait for the result in this call instead."`
 }
 
 type shellListOutput struct {

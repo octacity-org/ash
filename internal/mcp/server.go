@@ -27,6 +27,7 @@ type execInput struct {
 	TimeoutMS int64             `json:"timeout_ms,omitempty"`
 	Stdin     *string           `json:"stdin,omitempty" jsonschema:"UTF-8 text forwarded to the remote process stdin, at most 64 KiB. Set it to an empty string to send empty input."`
 	StdinB64  *string           `json:"stdin_base64,omitempty" jsonschema:"Base64-encoded binary forwarded to the remote process stdin, at most 64 KiB. Mutually exclusive with stdin."`
+	Wait      bool              `json:"wait,omitempty" jsonschema:"Optional. When the client supports MCP tasks, the call runs in the background by default and its result arrives when it finishes. Set true to wait for the result in this call instead."`
 }
 type execOutput struct {
 	ExitCode        int    `json:"exit_code"`
@@ -39,6 +40,11 @@ type execOutput struct {
 type fileInput struct {
 	Host string `json:"host"`
 	Path string `json:"path"`
+}
+type downloadInput struct {
+	Host string `json:"host"`
+	Path string `json:"path"`
+	Wait bool   `json:"wait,omitempty" jsonschema:"Optional. When the client supports MCP tasks, the call runs in the background by default and its result arrives when it finishes. Set true to wait for the result in this call instead."`
 }
 type readInput struct {
 	Host     string `json:"host"`
@@ -91,6 +97,7 @@ type uploadInput struct {
 	Host    string           `json:"host"`
 	Path    string           `json:"path"`
 	Entries []treeInputEntry `json:"entries"`
+	Wait    bool             `json:"wait,omitempty" jsonschema:"Optional. When the client supports MCP tasks, the call runs in the background by default and its result arrives when it finishes. Set true to wait for the result in this call instead."`
 }
 type okOutput struct {
 	OK bool `json:"ok"`
@@ -133,7 +140,12 @@ func execStdin(in execInput) ([]byte, bool, error) {
 }
 
 func New(s *service.Service, shells *service.ShellService) *sdk.Server {
-	server := sdk.NewServer(&sdk.Implementation{Name: "ash", Version: Version}, nil)
+	server := sdk.NewServer(&sdk.Implementation{Name: "ash", Version: Version}, &sdk.ServerOptions{
+		Capabilities: &sdk.ServerCapabilities{
+			Logging:    &sdk.LoggingCapabilities{},
+			Extensions: map[string]any{tasksExtension: map[string]any{}},
+		},
+	})
 	sdk.AddTool(server, &sdk.Tool{Name: "ash_hosts", Description: "List configured hosts, granted capabilities, and policy limits (path roots, allowed commands, bounds, shell backend)."}, func(ctx context.Context, _ *sdk.CallToolRequest, _ struct{}) (*sdk.CallToolResult, hostsResult, error) {
 		return nil, hostsResult{Hosts: s.Hosts()}, nil
 	})
@@ -222,7 +234,7 @@ func New(s *service.Service, shells *service.ShellService) *sdk.Server {
 		err = s.AtomicWrite(ctx, in.Host, in.Path, data)
 		return nil, writeOutput{Size: len(data)}, err
 	})
-	sdk.AddTool(server, &sdk.Tool{Name: "ash_download", Description: "Return a bounded remote directory tree (max 4 MiB, 1000 entries, depth 32) as base64 file entries. Symlinks are skipped. Requires read capability."}, func(ctx context.Context, _ *sdk.CallToolRequest, in fileInput) (*sdk.CallToolResult, downloadOutput, error) {
+	sdk.AddTool(server, &sdk.Tool{Name: "ash_download", Description: "Return a bounded remote directory tree (max 4 MiB, 1000 entries, depth 32) as base64 file entries. Symlinks are skipped. Requires read capability."}, func(ctx context.Context, _ *sdk.CallToolRequest, in downloadInput) (*sdk.CallToolResult, downloadOutput, error) {
 		entries, err := s.ReadTree(ctx, in.Host, in.Path)
 		if err != nil {
 			return nil, downloadOutput{}, err
@@ -256,5 +268,6 @@ func New(s *service.Service, shells *service.ShellService) *sdk.Server {
 		return nil, writeOutput{Size: total}, err
 	})
 	registerShellTools(server, shells)
+	registerTasks(server)
 	return server
 }

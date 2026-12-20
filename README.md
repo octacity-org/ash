@@ -251,7 +251,7 @@ Client configuration formats vary. ASH serves only stdio; stdout is reserved for
 | Tool | Inputs | Result |
 | --- | --- | --- |
 | `ash_hosts` | `{}` | Public host metadata, capabilities, `shell_backend`, and any policy limits (`read_roots`, `write_roots`, `cwd_roots`, `allowed_commands`, `allow_shell`, `max_timeout_seconds`, `max_input_bytes`, `max_output_bytes`, `max_stream_bytes`, `forward_targets`) |
-| `ash_exec` | `host`, `command` **or** `argv`; optional `cwd`, `env`, `timeout_ms`, `stdin`, `stdin_base64` | `exit_code`, `stdout`, `stderr`, truncation flags, `duration_ms` |
+| `ash_exec` | `host`, `command` **or** `argv`; optional `cwd`, `env`, `timeout_ms`, `stdin`, `stdin_base64`, `wait` | `exit_code`, `stdout`, `stderr`, truncation flags, `duration_ms` |
 | `ash_read` | `host`, `path`; optional `encoding` (`text`/`base64`), `offset`, `limit` | `content` or `content_base64`, and byte `size`; slice reads add `offset` and `file_size` |
 | `ash_write` | `host`, `path`, `content` or `content_base64` | Written byte `size` |
 | `ash_stat` | `host`, `path` | `path`, `size`, `mode`, `is_dir`, `modified_at` |
@@ -260,16 +260,24 @@ Client configuration formats vary. ASH serves only stdio; stdout is reserved for
 | `ash_rename` | `host`, `from`, `to` | `ok` |
 | `ash_remove` | `host`, `path` | `ok` (non-recursive) |
 | `ash_write_atomic` | `host`, `path`, `content` or `content_base64` | Written byte `size` |
-| `ash_download` | `host`, `path` | `entries`: bounded tree with `path`, `is_dir`, `mode`, `size`, `content_base64` |
-| `ash_upload` | `host`, `path`, `entries` | Written byte `size` |
+| `ash_download` | `host`, `path`; optional `wait` | `entries`: bounded tree with `path`, `is_dir`, `mode`, `size`, `content_base64` |
+| `ash_upload` | `host`, `path`, `entries`; optional `wait` | Written byte `size` |
 | `ash_shell_create` | `host`; optional `cwd` | `id`, `host`, `backend` |
 | `ash_shell_list` | `host` | `shells`: live ASH-owned shells |
 | `ash_shell_send` | `host`, `shell_id`, `input` | `sent`, `cursor` (captured before delivery) |
 | `ash_shell_read` | `host`, `shell_id`; optional `cursor` | `content`, `cursor`, `truncated`, `resync` |
-| `ash_shell_wait` | `host`, `shell_id`, `timeout_ms`; optional `cursor`, `until`, `regex` | `content`, `cursor`, `matched`, `truncated`, `resync`, `timed_out` |
+| `ash_shell_wait` | `host`, `shell_id`, `timeout_ms`; optional `cursor`, `until`, `regex`, `wait` | `content`, `cursor`, `matched`, `truncated`, `resync`, `timed_out` |
 | `ash_shell_close` | `host`, `shell_id` | `closed` |
 
 `ash_exec` accepts standard input as UTF-8 `stdin` or base64 `stdin_base64` (mutually exclusive, at most 64 KiB); set either to an empty value to send empty input. A non-zero remote process exit is a successful MCP tool result. Connection, authentication, trust, policy and timeout failures are tool errors. `ash_read` returns UTF-8 `content` by default and rejects invalid UTF-8; pass `encoding: "base64"` for binary files. Setting `offset` or `limit` reads a slice of a file of any size (negative `offset` tails it); text slices drop a partial UTF-8 character at either edge and report the adjusted `offset`, so the next slice can start at `offset + size`. `ash_write` and `ash_write_atomic` accept `content` or `content_base64`, but not both. Host listings omit identity paths and authentication internals.
+
+### Background tasks
+
+ASH supports the MCP [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview) (`io.modelcontextprotocol/tasks`). When a client declares it on a request, `ash_exec`, `ash_shell_wait`, `ash_download` and `ash_upload` run in the background by default: the call returns a task ID immediately, and the client polls `tasks/get` until the task is `completed`, `failed` or `cancelled`. The finished task carries the same result the call would have returned inline. Clients such as Claude Code move the call to the background and hand the result back when it finishes. `tasks/cancel` stops a running task.
+
+Pass `wait: true` to get the result in the same call. Clients that do not declare the extension always get the result inline, as before, and the other tools always answer inline.
+
+Tasks live in the ASH MCP process: they keep running while the client works on other things, but end when that process exits. A finished task stays readable for an hour. Policy limits such as `max_timeout_seconds` apply to background calls exactly as to inline ones. Use a persistent shell for work that must outlive the MCP session.
 
 Capabilities grant access with the remote account's permissions. A bare boolean `exec`/`read`/`write`/`forward` does not constrain paths, commands or targets, and an enabled `exec` capability can itself read or modify files. Optional policy fields (`read_roots`, `write_roots`, `cwd_roots`, `allowed_commands`, `allow_shell`, `forward_targets`, bound settings) add enforcement; configure only hosts and accounts you intend the connected agent to operate.
 
@@ -277,7 +285,7 @@ Capabilities grant access with the remote account's permissions. A bare boolean 
 
 CLI and MCP call the same service layer. Services resolve hosts, enforce policy, and set deadlines. The transport interface implements execution and file operations; its SSH backend pools verified SSH connections and uses SFTP. Transport code does not make authorization decisions. A separate shell service enforces the same host policy and calls a shell backend interface. The tmux and Zellij backends use the SSH transport for short control commands; CLI and MCP contain no backend-specific logic.
 
-ASH excludes full-screen terminal attachment, jobs, synchronization, forwarding, discovery, sudo handling, and HTTP.
+ASH excludes full-screen terminal attachment, synchronization, forwarding, discovery, sudo handling, and HTTP.
 
 ## Verify
 
