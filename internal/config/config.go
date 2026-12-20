@@ -52,6 +52,9 @@ func Parse(data []byte) (Config, error) {
 		default:
 			return c, fmt.Errorf("host %q: shell_backend must be tmux or zellij", name)
 		}
+		if err := h.ValidateShellSettings(); err != nil {
+			return c, fmt.Errorf("host %q: %w", name, err)
+		}
 		h.Name = name
 		c.Hosts[name] = h
 	}

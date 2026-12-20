@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"ash/internal/service"
 	"ash/internal/shell"
@@ -9,8 +11,17 @@ import (
 )
 
 type shellCreateInput struct {
-	Host string `json:"host"`
-	Cwd  string `json:"cwd,omitempty"`
+	Host               string `json:"host"`
+	Cwd                string `json:"cwd,omitempty"`
+	Name               string `json:"name,omitempty" jsonschema:"Optional name such as main or build: 1-64 letters, digits, '.', '_' or '-'. If a live shell with this name exists on the host, it is returned with reused=true instead of creating another."`
+	IdleTimeoutSeconds *int64 `json:"idle_timeout_seconds,omitempty" jsonschema:"Optional. ASH closes the shell after this many seconds without use or output; 0 keeps it until closed. Defaults to the host's shell_idle_timeout (1 hour unless configured)."`
+}
+type shellRunInput struct {
+	Host      string `json:"host"`
+	ShellID   string `json:"shell_id"`
+	Command   string `json:"command" jsonschema:"Shell code to run in the shell's current directory and environment. Changes such as cd or export persist for later commands."`
+	TimeoutMS int64  `json:"timeout_ms,omitempty" jsonschema:"Optional timeout in milliseconds, at most 300000; default 60000. On timeout the command keeps running."`
+	Wait      bool   `json:"wait,omitempty" jsonschema:"Optional. When the client supports MCP tasks, the call runs in the background by default and its result arrives when it finishes. Set true to wait for the result in this call instead."`
 }
 type shellHostInput struct {
 	Host string `json:"host"`
@@ -49,9 +60,25 @@ type shellCloseOutput struct {
 }
 
 func registerShellTools(server *sdk.Server, s *service.ShellService) {
-	sdk.AddTool(server, &sdk.Tool{Name: "ash_shell_create", Description: "Create a persistent shell on a host. Requires exec capability. The shell survives ASH/SSH disconnects."}, func(ctx context.Context, _ *sdk.CallToolRequest, in shellCreateInput) (*sdk.CallToolResult, shell.Info, error) {
-		info, err := s.Create(ctx, in.Host, in.Cwd)
+	sdk.AddTool(server, &sdk.Tool{Name: "ash_shell_create", Description: "Create a persistent shell on a host, or return the live shell with the given name. Requires exec capability. The shell survives ASH/SSH disconnects and keeps its directory and environment between commands; reuse one shell instead of creating one per command. ASH closes shells left idle past their timeout and refuses new ones past the host's max_shells limit."}, func(ctx context.Context, _ *sdk.CallToolRequest, in shellCreateInput) (*sdk.CallToolResult, shell.Info, error) {
+		opts := shell.CreateOptions{Cwd: in.Cwd, Name: in.Name}
+		if in.IdleTimeoutSeconds != nil {
+			if *in.IdleTimeoutSeconds < 0 || *in.IdleTimeoutSeconds > int64((1<<63-1)/time.Second) {
+				return nil, shell.Info{}, fmt.Errorf("idle_timeout_seconds is out of range")
+			}
+			timeout := time.Duration(*in.IdleTimeoutSeconds) * time.Second
+			opts.IdleTimeout = &timeout
+		}
+		info, err := s.Create(ctx, in.Host, opts)
 		return nil, info, err
+	})
+	sdk.AddTool(server, &sdk.Tool{Name: "ash_shell_run", Description: "Run a command in a persistent shell and wait for it to finish. Returns its output and exit_code. Requires exec capability and a POSIX-compatible shell (sh, bash, zsh); refused while a tmux shell is running another command. If the timeout passes first, exit_code is null and the command keeps running: call ash_shell_wait with the returned cursor and until set to wait_until."}, func(ctx context.Context, _ *sdk.CallToolRequest, in shellRunInput) (*sdk.CallToolResult, shell.RunResult, error) {
+		timeout, err := service.TimeoutMillis(in.TimeoutMS)
+		if err != nil {
+			return nil, shell.RunResult{}, err
+		}
+		result, err := s.Run(ctx, in.Host, in.ShellID, in.Command, timeout)
+		return nil, result, err
 	})
 	sdk.AddTool(server, &sdk.Tool{Name: "ash_shell_list", Description: "List live ASH-owned shells on a host, querying the remote backend. Requires exec capability."}, func(ctx context.Context, _ *sdk.CallToolRequest, in shellHostInput) (*sdk.CallToolResult, shellListOutput, error) {
 		shells, err := s.List(ctx, in.Host)

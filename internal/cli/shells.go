@@ -14,20 +14,16 @@ import (
 
 func runShell(ctx context.Context, args []string, s *service.ShellService, in io.Reader, out, errout io.Writer) error {
 	if len(args) < 2 {
-		return fmt.Errorf("shell requires create|list|send|read|close HOST")
+		return fmt.Errorf("shell requires create|list|send|run|read|wait|close HOST")
 	}
 	operation, name := args[0], args[1]
 	switch operation {
 	case "create":
-		cwd := ""
-		if len(args) == 4 && args[2] == "--cwd" {
-			cwd = args[3]
-		} else if len(args) == 3 && strings.HasPrefix(args[2], "--cwd=") {
-			cwd = strings.TrimPrefix(args[2], "--cwd=")
-		} else if len(args) != 2 {
-			return fmt.Errorf("shell create requires HOST [--cwd PATH]")
+		opts, err := parseShellCreate(args[2:])
+		if err != nil {
+			return err
 		}
-		info, err := s.Create(ctx, name, cwd)
+		info, err := s.Create(ctx, name, opts)
 		if err != nil {
 			return err
 		}
@@ -99,6 +95,8 @@ func runShell(ctx context.Context, args []string, s *service.ShellService, in io
 		return err
 	case "wait":
 		return runShellWait(ctx, s, args, name, out)
+	case "run":
+		return runShellRun(ctx, s, args, name, in, out)
 	case "close":
 		if len(args) != 3 {
 			return fmt.Errorf("shell close requires HOST ID")
@@ -107,6 +105,103 @@ func runShell(ctx context.Context, args []string, s *service.ShellService, in io
 	default:
 		return fmt.Errorf("unknown shell operation %q", operation)
 	}
+}
+
+func parseShellCreate(args []string) (shell.CreateOptions, error) {
+	var opts shell.CreateOptions
+	for i := 0; i < len(args); i++ {
+		flag, value, inline := strings.Cut(args[i], "=")
+		if !inline {
+			if i+1 == len(args) {
+				return opts, fmt.Errorf("shell create requires HOST [--cwd PATH] [--name NAME] [--idle-timeout DURATION]")
+			}
+			i++
+			value = args[i]
+		}
+		switch flag {
+		case "--cwd":
+			opts.Cwd = value
+		case "--name":
+			opts.Name = value
+		case "--idle-timeout":
+			timeout, err := time.ParseDuration(value)
+			if err != nil {
+				return opts, fmt.Errorf("--idle-timeout: %w", err)
+			}
+			opts.IdleTimeout = &timeout
+		default:
+			return opts, fmt.Errorf("unknown shell create option %q", flag)
+		}
+	}
+	return opts, nil
+}
+
+// shellExit carries the exit status of a command run in a shell.
+type shellExit struct{ code int }
+
+func (e shellExit) Error() string { return fmt.Sprintf("command exited with status %d", e.code) }
+
+func runShellRun(ctx context.Context, s *service.ShellService, args []string, name string, in io.Reader, out io.Writer) error {
+	if len(args) < 3 {
+		return fmt.Errorf("shell run requires HOST ID [--timeout DURATION] [--json] [--] [COMMAND]")
+	}
+	var timeout time.Duration
+	asJSON := false
+	command, hasCommand := "", false
+	for i := 3; i < len(args); i++ {
+		arg := args[i]
+		var err error
+		switch {
+		case arg == "--json":
+			asJSON = true
+		case arg == "--timeout":
+			if i++; i == len(args) {
+				return fmt.Errorf("--timeout requires a value")
+			}
+			timeout, err = time.ParseDuration(args[i])
+		case strings.HasPrefix(arg, "--timeout="):
+			timeout, err = time.ParseDuration(strings.TrimPrefix(arg, "--timeout="))
+		case arg == "--" && i+2 == len(args):
+			command, hasCommand = args[i+1], true
+			i++
+		case !strings.HasPrefix(arg, "--") && i+1 == len(args):
+			command, hasCommand = arg, true
+		default:
+			return fmt.Errorf("unknown shell run option %q", arg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !hasCommand {
+		data, err := readInput(ctx, in, shell.MaxInputSize)
+		if err != nil {
+			return err
+		}
+		command = string(data)
+	}
+	result, err := s.Run(ctx, name, args[2], command, timeout)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		if err = json.NewEncoder(out).Encode(result); err != nil {
+			return err
+		}
+	} else if _, err = io.WriteString(out, result.Output); err != nil {
+		return err
+	}
+	if result.ExitCode == nil {
+		reason := "the command is still running"
+		if result.Truncated {
+			reason = "the output reached the size limit before the command finished"
+		}
+		return fmt.Errorf("%s; wait for it with: ash shell wait %s %s --cursor %s --until %s", reason, name, args[2], result.Cursor, result.WaitUntil)
+	}
+	if *result.ExitCode != 0 {
+		return shellExit{code: *result.ExitCode}
+	}
+	return nil
 }
 
 func runShellWait(ctx context.Context, s *service.ShellService, args []string, name string, out io.Writer) error {

@@ -187,26 +187,39 @@ Zellij was the default before tmux. ASH lists and controls only shells of the ho
 CLI and MCP behavior is backend-independent; backend-specific features are never exposed. Both backends map ASH-generated IDs to a reserved remote namespace (`ash-<id>`) and query the backend for liveness rather than trusting local metadata, so ASH lists and controls only its own sessions. tmux uses a dedicated server socket (`tmux -L ash`), keeping ASH sessions fully separate from the user's personal sessions. Shells are separate from one-shot `exec`: shell variables, working directory, and running commands survive ASH process exits and SSH disconnects. ASH opens short SSH connections to control the backend; it does not keep an SSH session alive.
 
 ```sh
-./ash shell create example --cwd '~/projects'
+./ash shell create example --cwd '~/projects' --name main
 ./ash shell list example
 ```
 
-Creation returns JSON containing an ASH `id`, `host`, and `backend`. Set `SHELL_ID` to the returned `id`, then:
+Creation returns JSON containing an ASH `id`, `host`, `backend`, and `name` when one was given. Set `SHELL_ID` to the returned `id`, then:
 
 ```sh
+./ash shell run example "$SHELL_ID" -- 'make test'
 printf 'pwd\n' | ./ash shell send example "$SHELL_ID"
 ./ash shell read example "$SHELL_ID"
 ./ash shell wait example "$SHELL_ID" --until READY --timeout 30s
 ./ash shell close example "$SHELL_ID"
 ```
 
+`--name` makes creation reusable: when a live shell with that name exists on the host, ASH returns it with `reused: true` instead of starting another. Names are 1–64 letters, digits, `.`, `_` or `-`. An agent that creates its shell by name on every task therefore keeps working in one shell.
+
+`run` sends a command, waits for it to finish, prints its output and exits with its exit status (`--json` returns `output`, `exit_code`, `cursor`, `timed_out`, `truncated`). The command runs in the shell's current directory and environment, so `cd` and `export` carry over to later commands. `--timeout` defaults to one minute and is capped at five. If it passes first, the command keeps running, `exit_code` is null, and `wait_until` names the text to pass to `wait --until` with the returned cursor. `run` is refused while the shell is still running a command (tmux only; Zellij cannot report it). It needs a POSIX-compatible shell (sh, bash, zsh), and `exit` in the command ends the shell itself.
+
+ASH closes shells nobody uses. A shell expires when it has had no ASH operation and, with tmux, no output for the host's `shell_idle_timeout` (default one hour). A tmux shell running a command is never expired, however quiet. Zellij reports neither output nor running commands to ASH, so a quiet Zellij shell running a long command can expire; give such a shell a longer `--idle-timeout`, or `0`. `--idle-timeout DURATION` on create overrides the timeout for one shell, and `0` keeps it until closed. Expired shells are closed when the host's shells are next listed or created; there is no background process. Each host allows `max_shells` live ASH shells (default 8, at most 100); creating one more fails and lists the open shells to reuse or close.
+
+```toml
+[hosts.example]
+shell_idle_timeout = "30m"   # Go duration; "0" keeps idle shells
+max_shells = 4
+```
+
 `send` accepts an optional literal INPUT argument, or reads stdin when omitted. It adds no newline: include one to submit a command. It returns after delivering input, without waiting for the shell command to finish. Input is UTF-8 without NUL and is limited to 64 KiB. Over MCP, `ash_shell_send` returns a `cursor` captured just before delivery; pass it to `ash_shell_wait` to observe only the output that input produced, without a separate read.
 
-`read` returns rendered terminal text and available scrollback, with stdout and stderr merged. Without a cursor it returns a full snapshot (and may repeat previous output). `--json` includes an opaque `cursor`; pass `--cursor VALUE` on the next read to receive only output added since the snapshot that produced it. A cursor is a byte-delta optimization over append-like output, not a terminal event log: if the pane changed, scrollback was truncated, or a redraw altered earlier bytes, the read returns a full snapshot with `resync: true` and a fresh cursor. Expired or malformed cursors resynchronize rather than fail. Snapshots are bounded by the existing 8 MiB transport limit and report truncation. This is a polling interface, with no streaming or full-screen TUI support and no per-command exit status. Use one-shot `exec` when you need a structured command result.
+`read` returns rendered terminal text and available scrollback, with stdout and stderr merged. Without a cursor it returns a full snapshot (and may repeat previous output). `--json` includes an opaque `cursor`; pass `--cursor VALUE` on the next read to receive only output added since the snapshot that produced it. A cursor is a byte-delta optimization over append-like output, not a terminal event log: if the pane changed, scrollback was truncated, or a redraw altered earlier bytes, the read returns a full snapshot with `resync: true` and a fresh cursor. Expired or malformed cursors resynchronize rather than fail. Snapshots are bounded by the existing 8 MiB transport limit and report truncation. This is a polling interface, with no streaming or full-screen TUI support. Use `run` or one-shot `exec` when you need a command's exit status.
 
 `wait` blocks until new output arrives, or until a `--until` literal or `--regex` expression appears, and returns the observed output plus the next cursor. `--timeout` must be positive and is capped at five minutes. On timeout the persistent shell stays open; `--json` reports `matched`, `timed_out`, `truncated`, and `resync`. Matching runs against the bounded new output across chunk boundaries. This observes terminal output, not command completion or exit status.
 
-Every shell operation requires the host's existing `exec` capability and the same shell-code permission as `exec` (see `allowed_commands` above). No additional policy flag is introduced. ASH-generated IDs map to reserved remote session names; ASH lists and controls only sessions in that namespace. Liveness is queried from the backend, with no local session metadata to become stale. Exited sessions are not listed. Closing a shell is idempotent and also removes its ASH-owned backend configuration after an external termination. The namespace is organizational ownership, not isolation from other processes running as the same remote account. With Zellij, startup settings live in the remote `~/.cache/ash/shells/ID/config.kdl` until the shell is closed; this file is configuration, not a liveness record.
+Every shell operation requires the host's existing `exec` capability and the same shell-code permission as `exec` (see `allowed_commands` above). No additional policy flag is introduced. ASH-generated IDs map to reserved remote session names; ASH lists and controls only sessions in that namespace. Liveness is queried from the backend, with no local session metadata to become stale. Exited sessions are not listed. Closing a shell is idempotent and also removes its ASH-owned backend configuration after an external termination. The namespace is organizational ownership, not isolation from other processes running as the same remote account. tmux shells keep their name, idle timeout and last ASH use in tmux session options. With Zellij, startup settings live in the remote `~/.cache/ash/shells/ID/config.kdl`, beside `name`, `idle` and `used` files, until the shell is closed; these files are configuration, not a liveness record.
 
 Control operations have a 30-second deadline. That deadline limits the control request, not the lifetime of the persistent shell or a command sent to it. Persistence covers ASH/SSH disconnects, not host reboots or termination of the backend (the tmux server or Zellij). Treat a canceled or failed send as potentially delivered; do not blindly retry commands with side effects.
 
@@ -250,7 +263,7 @@ Client configuration formats vary. ASH serves only stdio; stdout is reserved for
 
 | Tool | Inputs | Result |
 | --- | --- | --- |
-| `ash_hosts` | `{}` | Public host metadata, capabilities, `shell_backend`, and any policy limits (`read_roots`, `write_roots`, `cwd_roots`, `allowed_commands`, `allow_shell`, `max_timeout_seconds`, `max_input_bytes`, `max_output_bytes`, `max_stream_bytes`, `forward_targets`) |
+| `ash_hosts` | `{}` | Public host metadata, capabilities, `shell_backend`, and any policy limits (`read_roots`, `write_roots`, `cwd_roots`, `allowed_commands`, `allow_shell`, `max_timeout_seconds`, `max_input_bytes`, `max_output_bytes`, `max_stream_bytes`, `forward_targets`), and for exec hosts `shell_idle_timeout_seconds` and `max_shells` |
 | `ash_exec` | `host`, `command` **or** `argv`; optional `cwd`, `env`, `timeout_ms`, `stdin`, `stdin_base64`, `wait` | `exit_code`, `stdout`, `stderr`, truncation flags, `duration_ms` |
 | `ash_read` | `host`, `path`; optional `encoding` (`text`/`base64`), `offset`, `limit` | `content` or `content_base64`, and byte `size`; slice reads add `offset` and `file_size` |
 | `ash_write` | `host`, `path`, `content` or `content_base64` | Written byte `size` |
@@ -262,8 +275,9 @@ Client configuration formats vary. ASH serves only stdio; stdout is reserved for
 | `ash_write_atomic` | `host`, `path`, `content` or `content_base64` | Written byte `size` |
 | `ash_download` | `host`, `path`; optional `wait` | `entries`: bounded tree with `path`, `is_dir`, `mode`, `size`, `content_base64` |
 | `ash_upload` | `host`, `path`, `entries`; optional `wait` | Written byte `size` |
-| `ash_shell_create` | `host`; optional `cwd` | `id`, `host`, `backend` |
+| `ash_shell_create` | `host`; optional `cwd`, `name`, `idle_timeout_seconds` | `id`, `host`, `backend`, `name`, `reused` |
 | `ash_shell_list` | `host` | `shells`: live ASH-owned shells |
+| `ash_shell_run` | `host`, `shell_id`, `command`; optional `timeout_ms`, `wait` | `output`, `exit_code`, `cursor`, `timed_out`, `truncated`, `resync`, `wait_until` |
 | `ash_shell_send` | `host`, `shell_id`, `input` | `sent`, `cursor` (captured before delivery) |
 | `ash_shell_read` | `host`, `shell_id`; optional `cursor` | `content`, `cursor`, `truncated`, `resync` |
 | `ash_shell_wait` | `host`, `shell_id`, `timeout_ms`; optional `cursor`, `until`, `regex`, `wait` | `content`, `cursor`, `matched`, `truncated`, `resync`, `timed_out` |
@@ -273,7 +287,7 @@ Client configuration formats vary. ASH serves only stdio; stdout is reserved for
 
 ### Background tasks
 
-ASH supports the MCP [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview) (`io.modelcontextprotocol/tasks`). When a client declares it on a request, `ash_exec`, `ash_shell_wait`, `ash_download` and `ash_upload` run in the background by default: the call returns a task ID immediately, and the client polls `tasks/get` until the task is `completed`, `failed` or `cancelled`. The finished task carries the same result the call would have returned inline. Clients such as Claude Code move the call to the background and hand the result back when it finishes. `tasks/cancel` stops a running task.
+ASH supports the MCP [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview) (`io.modelcontextprotocol/tasks`). When a client declares it on a request, `ash_exec`, `ash_shell_run`, `ash_shell_wait`, `ash_download` and `ash_upload` run in the background by default: the call returns a task ID immediately, and the client polls `tasks/get` until the task is `completed`, `failed` or `cancelled`. The finished task carries the same result the call would have returned inline. Clients such as Claude Code move the call to the background and hand the result back when it finishes. `tasks/cancel` stops a running task.
 
 Pass `wait: true` to get the result in the same call. Clients that do not declare the extension always get the result inline, as before, and the other tools always answer inline.
 

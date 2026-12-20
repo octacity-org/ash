@@ -33,6 +33,7 @@ const (
 var asyncTools = map[string]bool{
 	"ash_exec":       true,
 	"ash_shell_wait": true,
+	"ash_shell_run":  true,
 	"ash_download":   true,
 	"ash_upload":     true,
 }

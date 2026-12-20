@@ -292,8 +292,8 @@ type shellRecorder struct {
 }
 
 func (r *shellRecorder) Name() string { return "test" }
-func (r *shellRecorder) Create(_ context.Context, _ host.Host, id, cwd string) error {
-	r.cwd = cwd
+func (r *shellRecorder) Create(_ context.Context, _ host.Host, id string, opts shell.CreateOptions) error {
+	r.cwd = opts.Cwd
 	r.id = id
 	return nil
 }
@@ -325,6 +325,12 @@ func (r *shellRecorder) List(context.Context, host.Host) ([]string, error) {
 		return []string{}, nil
 	}
 	return []string{r.id}, nil
+}
+func (r *shellRecorder) Statuses(context.Context, host.Host) ([]shell.Status, error) {
+	if r.id == "" {
+		return []shell.Status{}, nil
+	}
+	return []shell.Status{{ID: r.id}}, nil
 }
 func (r *shellRecorder) Read(_ context.Context, _ host.Host, _ string, req shell.ReadRequest) (shell.Output, error) {
 	r.cursor = req.Cursor
@@ -364,5 +370,41 @@ func TestShellCLIListReadCloseAndInputLimit(t *testing.T) {
 	}
 	if code := run("shell", "list", "h"); code != 0 || out.String() != "[]\n" {
 		t.Fatalf("%d %q", code, out.String())
+	}
+}
+
+// runRecorder answers each command Run sends with fixed output and exit code.
+type runRecorder struct {
+	shellRecorder
+	code string
+}
+
+func (r *runRecorder) Send(_ context.Context, _ host.Host, _ string, input string) error {
+	nonce := strings.SplitN(input, "_%s_", 2)[1][:16]
+	r.input = input + "__ASH_BEGIN_" + nonce + "__\nhello\n__ASH_END_" + nonce + "_" + r.code + "__\n"
+	return nil
+}
+
+func TestShellCLICreateOptionsAndRun(t *testing.T) {
+	r := &runRecorder{code: "7"}
+	shells := service.NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}}}), r)
+	var out, errout bytes.Buffer
+	code := Run(context.Background(), []string{"shell", "create", "h", "--name", "main", "--idle-timeout=10m"}, nil, shells, strings.NewReader(""), &out, &errout)
+	if code != 0 || !strings.Contains(out.String(), `"name":"main"`) {
+		t.Fatalf("%d %q %q", code, out.String(), errout.String())
+	}
+	if code = Run(context.Background(), []string{"shell", "create", "h", "--idle-timeout", "soon"}, nil, shells, strings.NewReader(""), &out, &errout); code != 1 {
+		t.Fatal("accepted invalid idle timeout")
+	}
+	out.Reset()
+	code = Run(context.Background(), []string{"shell", "run", "h", r.id, "--timeout", "1s", "--", "echo hello; false"}, nil, shells, strings.NewReader(""), &out, &errout)
+	if code != 7 || out.String() != "hello" || !strings.Contains(r.input, "\necho hello; false\n") {
+		t.Fatalf("%d %q %q", code, out.String(), r.input)
+	}
+	r.code = "0"
+	out.Reset()
+	code = Run(context.Background(), []string{"shell", "run", "h", r.id, "--json"}, nil, shells, strings.NewReader("true"), &out, &errout)
+	if code != 0 || !strings.Contains(out.String(), `"exit_code":0`) {
+		t.Fatalf("%d %q %q", code, out.String(), errout.String())
 	}
 }

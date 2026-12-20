@@ -7,6 +7,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeTransport struct {
@@ -146,7 +147,48 @@ func TestCloseAbsentShellCleansOnlyItsConfig(t *testing.T) {
 	if err := New(f).Close(context.Background(), host.Host{}, testID); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.commands) != 3 || !strings.Contains(f.commands[2], "/shells/"+testID+"/config.kdl") {
+	if len(f.commands) != 3 || !strings.Contains(f.commands[2], "/shells/"+testID+"/config.kdl") || !strings.Contains(f.commands[2], "/shells/"+testID+`/used"`) {
 		t.Fatal(f.commands)
+	}
+}
+
+func TestCreateRecordsMetadataBeforeStarting(t *testing.T) {
+	f := &fakeTransport{results: []transport.ExecResult{{}, {}, {Stdout: "ash-" + testID + " [Created now]\n"}}}
+	idle := 0 * time.Second
+	if err := New(f).Create(context.Background(), host.Host{}, testID, shell.CreateOptions{Name: "build", IdleTimeout: &idle}); err != nil {
+		t.Fatal(err)
+	}
+	create := f.commands[1]
+	start := strings.Index(create, "attach --create-background")
+	for _, write := range []string{`date +%s > "$ash_dir/used"`, `printf '%s' 'build' > "$ash_dir/name"`, `printf '%s' 0 > "$ash_dir/idle"`} {
+		if i := strings.Index(create, write); i < 0 || i > start {
+			t.Fatalf("%s is not written before the session starts: %s", write, create)
+		}
+	}
+	if !strings.HasSuffix(create, touch(testID)) {
+		t.Fatalf("last use is not refreshed after the session starts: %s", create)
+	}
+}
+
+func TestStatusesReadShellMetadata(t *testing.T) {
+	f := &fakeTransport{results: []transport.ExecResult{
+		{Stdout: "ash-" + testID + " [Created now]\n"},
+		{Stdout: "now|1000\nshell|" + testID + "|build|0|880\n"},
+	}}
+	statuses, err := New(f).Statuses(context.Background(), host.Host{})
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("%+v %v", statuses, err)
+	}
+	st := statuses[0]
+	if st.ID != testID || st.Name != "build" || st.IdleTimeout == nil || *st.IdleTimeout != 0 || st.Idle != 120*time.Second || st.Busy {
+		t.Fatalf("%+v", st)
+	}
+	if !strings.Contains(f.commands[1], "for ash_id in "+testID+";") {
+		t.Fatal(f.commands[1])
+	}
+	// No live shells means no metadata query.
+	f = &fakeTransport{result: transport.ExecResult{ExitCode: 1, Stderr: "No active zellij sessions found."}}
+	if statuses, err = New(f).Statuses(context.Background(), host.Host{}); err != nil || len(statuses) != 0 || len(f.commands) != 1 {
+		t.Fatalf("%+v %v %v", statuses, err, f.commands)
 	}
 }

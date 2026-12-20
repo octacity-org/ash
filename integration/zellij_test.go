@@ -70,7 +70,7 @@ func TestZellij(t *testing.T) {
 		}
 	})
 	t.Log("creating isolated background session")
-	if err = backend.Create(ctx, h, id, cwd); err != nil {
+	if err = backend.Create(ctx, h, id, shell.CreateOptions{Cwd: cwd}); err != nil {
 		t.Fatal(err)
 	}
 	// Fresh backends and short-lived transport connections must rediscover the shell.
@@ -141,7 +141,7 @@ func TestZellij(t *testing.T) {
 	if _, err = zellij.New(tr).Read(ctx, h, id, shell.ReadRequest{}); !errors.Is(err, shell.ErrNotFound) {
 		t.Fatalf("closed session: %v", err)
 	}
-	if err = backend.Create(ctx, h, id, cwd); err != nil {
+	if err = backend.Create(ctx, h, id, shell.CreateOptions{Cwd: cwd}); err != nil {
 		t.Fatal(err)
 	}
 	r, err = tr.Exec(ctx, h, transport.ExecRequest{Command: `zellij_bin=$(command -v zellij) || zellij_bin="$HOME/.cargo/bin/zellij"; "$zellij_bin" kill-session ` + sshtransport.QuoteShell("ash-"+id)})

@@ -20,18 +20,35 @@ type shellBackend struct {
 	input  string
 	cwd    string
 	cursor string
+	// status holds each shell's reported name, timeout, idle time and busy
+	// state, keyed by ID.
+	status map[string]shell.Status
 }
 
 func (b *shellBackend) Name() string { return "test" }
-func (b *shellBackend) Create(_ context.Context, _ host.Host, id, cwd string) error {
+func (b *shellBackend) Create(_ context.Context, _ host.Host, id string, opts shell.CreateOptions) error {
 	b.calls++
 	b.ids = append(b.ids, id)
-	b.cwd = cwd
+	b.cwd = opts.Cwd
+	if b.status == nil {
+		b.status = map[string]shell.Status{}
+	}
+	b.status[id] = shell.Status{Name: opts.Name, IdleTimeout: opts.IdleTimeout}
 	return nil
 }
 func (b *shellBackend) List(context.Context, host.Host) ([]string, error) {
 	b.calls++
 	return append([]string(nil), b.ids...), nil
+}
+func (b *shellBackend) Statuses(context.Context, host.Host) ([]shell.Status, error) {
+	b.calls++
+	out := make([]shell.Status, 0, len(b.ids))
+	for _, id := range b.ids {
+		st := b.status[id]
+		st.ID = id
+		out = append(out, st)
+	}
+	return out, nil
 }
 func (b *shellBackend) Send(_ context.Context, _ host.Host, id, input string) error {
 	b.calls++
@@ -43,9 +60,14 @@ func (b *shellBackend) Read(_ context.Context, _ host.Host, _ string, req shell.
 	b.cursor = req.Cursor
 	return shell.Output{Content: "output", Cursor: "cur"}, nil
 }
-func (b *shellBackend) Close(context.Context, host.Host, string) error {
+func (b *shellBackend) Close(_ context.Context, _ host.Host, id string) error {
 	b.calls++
-	b.ids = nil
+	for i, found := range b.ids {
+		if found == id {
+			b.ids = append(b.ids[:i], b.ids[i+1:]...)
+			break
+		}
+	}
 	return nil
 }
 
@@ -54,7 +76,7 @@ func TestShellPolicyDeniesEveryOperationBeforeBackend(t *testing.T) {
 	s := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Read: true, Write: true}}}), backend)
 	ctx := context.Background()
 	id := "sh_" + strings.Repeat("a", 32)
-	_, e1 := s.Create(ctx, "h", "")
+	_, e1 := s.Create(ctx, "h", shell.CreateOptions{})
 	_, e2 := s.List(ctx, "h")
 	e3 := s.Send(ctx, "h", id, "pwd\n")
 	_, e4 := s.Read(ctx, "h", id, "")
@@ -74,7 +96,7 @@ func TestShellServiceUsesBackendAcrossInstances(t *testing.T) {
 	hosts := host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}}})
 	ctx := context.Background()
 	s := NewShells(hosts, backend)
-	info, err := s.Create(ctx, "h", "~/project ' quoted")
+	info, err := s.Create(ctx, "h", shell.CreateOptions{Cwd: "~/project ' quoted"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,16 +145,16 @@ func TestShellServiceSelectsBackendPerHost(t *testing.T) {
 	})
 	s := NewShellsWithBackends(hosts, zellijBackend, tmuxBackend)
 	ctx := context.Background()
-	info, err := s.Create(ctx, "z", "")
+	info, err := s.Create(ctx, "z", shell.CreateOptions{})
 	if err != nil || info.Backend != "zellij" || zellijBackend.calls == 0 {
 		t.Fatalf("zellij: %+v %v", info, err)
 	}
-	info, err = s.Create(ctx, "t", "")
+	info, err = s.Create(ctx, "t", shell.CreateOptions{})
 	if err != nil || info.Backend != "tmux" || tmuxBackend.calls == 0 {
 		t.Fatalf("tmux: %+v %v", info, err)
 	}
 	unknown := NewShellsWithBackends(host.New(map[string]host.Host{"b": {Policy: policy.Policy{Exec: true}, ShellBackend: "nope"}}), zellijBackend)
-	if _, err := unknown.Create(ctx, "b", ""); err == nil {
+	if _, err := unknown.Create(ctx, "b", shell.CreateOptions{}); err == nil {
 		t.Fatal("accepted unavailable backend")
 	}
 }
@@ -226,6 +248,24 @@ func TestWaitCancellationDoesNotCloseShell(t *testing.T) {
 	}
 }
 
+// slowReadBackend blocks each read until its context ends, like a remote
+// read still in flight when the wait's deadline passes.
+type slowReadBackend struct{ waitBackend }
+
+func (b *slowReadBackend) Read(ctx context.Context, _ host.Host, _ string, _ shell.ReadRequest) (shell.Output, error) {
+	<-ctx.Done()
+	return shell.Output{}, ctx.Err()
+}
+
+func TestWaitDeadlineDuringReadIsTimeout(t *testing.T) {
+	b := &slowReadBackend{}
+	s := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}}}), b)
+	r, err := s.Wait(context.Background(), "h", "sh_"+strings.Repeat("a", 32), shell.WaitRequest{Cursor: "c", Timeout: 50 * time.Millisecond})
+	if err != nil || !r.TimedOut || r.Cursor != "c" {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
+
 func TestShellValidationAndCancellation(t *testing.T) {
 	backend := new(shellBackend)
 	s := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}}}), backend)
@@ -243,10 +283,10 @@ func TestShellValidationAndCancellation(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := s.Create(canceled, "h", ""); !errors.Is(err, context.Canceled) {
+	if _, err := s.Create(canceled, "h", shell.CreateOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(ctx, "missing", ""); !errors.Is(err, host.ErrHostNotFound) {
+	if _, err := s.Create(ctx, "missing", shell.CreateOptions{}); !errors.Is(err, host.ErrHostNotFound) {
 		t.Fatal(err)
 	}
 	if _, err := s.Read(ctx, "h", id, strings.Repeat("a", shell.MaxCursorSize+1)); err == nil {
@@ -271,7 +311,7 @@ func TestShellsHonorCommandConstraints(t *testing.T) {
 	s := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true, AllowedCommands: []string{"ls"}}}}), backend)
 	ctx := context.Background()
 	id := "sh_" + strings.Repeat("a", 32)
-	_, e1 := s.Create(ctx, "h", "")
+	_, e1 := s.Create(ctx, "h", shell.CreateOptions{})
 	e2 := s.Send(ctx, "h", id, "rm -rf /\n")
 	_, e3 := s.Wait(ctx, "h", id, shell.WaitRequest{Timeout: time.Second})
 	for _, err := range []error{e1, e2, e3} {
@@ -283,7 +323,7 @@ func TestShellsHonorCommandConstraints(t *testing.T) {
 		t.Fatalf("backend called %d times", backend.calls)
 	}
 	allowed := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true, AllowedCommands: []string{"ls"}, AllowShell: true}}}), backend)
-	if _, err := allowed.Create(ctx, "h", ""); err != nil {
+	if _, err := allowed.Create(ctx, "h", shell.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -293,20 +333,20 @@ func TestShellCreateEnforcesCwdRoots(t *testing.T) {
 	hosts := host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true, CwdRoots: []string{"/work"}}}})
 	ctx := context.Background()
 	unwired := NewShells(hosts, backend)
-	if _, err := unwired.Create(ctx, "h", "/work"); err == nil {
+	if _, err := unwired.Create(ctx, "h", shell.CreateOptions{Cwd: "/work"}); err == nil {
 		t.Fatal("cwd roots accepted without a canonicalizer")
 	}
 	s := NewShells(hosts, backend).WithCanonicalizer(cwdCanonicalizer{"~/link": "/etc"})
-	if _, err := s.Create(ctx, "h", "~/link"); !errors.Is(err, policy.ErrPermissionDenied) {
+	if _, err := s.Create(ctx, "h", shell.CreateOptions{Cwd: "~/link"}); !errors.Is(err, policy.ErrPermissionDenied) {
 		t.Fatalf("cwd outside roots: %v", err)
 	}
 	if backend.calls != 0 {
 		t.Fatal("denied cwd reached backend")
 	}
-	if _, err := s.Create(ctx, "h", "/work/app"); err != nil || backend.cwd != "/work/app" {
+	if _, err := s.Create(ctx, "h", shell.CreateOptions{Cwd: "/work/app"}); err != nil || backend.cwd != "/work/app" {
 		t.Fatalf("%v cwd=%q", err, backend.cwd)
 	}
-	if _, err := s.Create(ctx, "h", ""); err != nil {
+	if _, err := s.Create(ctx, "h", shell.CreateOptions{}); err != nil {
 		t.Fatalf("default cwd: %v", err)
 	}
 }
@@ -385,4 +425,112 @@ func (b *orderBackend) Read(_ context.Context, _ host.Host, _ string, req shell.
 func (b *orderBackend) Send(context.Context, host.Host, string, string) error {
 	b.events = append(b.events, "send")
 	return nil
+}
+
+func TestShellIdleExpiryReuseAndLimit(t *testing.T) {
+	ctx := context.Background()
+	backend := new(shellBackend)
+	hosts := host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}, MaxShells: 2}})
+	s := NewShells(hosts, backend)
+	keep := time.Duration(0)
+	first, err := s.Create(ctx, "h", shell.CreateOptions{Name: "main", IdleTimeout: &keep})
+	if err != nil || first.Name != "main" || first.Reused {
+		t.Fatalf("%+v %v", first, err)
+	}
+	again, err := s.Create(ctx, "h", shell.CreateOptions{Name: "main"})
+	if err != nil || again.ID != first.ID || !again.Reused || len(backend.ids) != 1 {
+		t.Fatalf("reuse: %+v %v %v", again, err, backend.ids)
+	}
+	second, err := s.Create(ctx, "h", shell.CreateOptions{Name: "build"})
+	if err != nil || second.ID == first.ID {
+		t.Fatalf("%+v %v", second, err)
+	}
+	_, err = s.Create(ctx, "h", shell.CreateOptions{})
+	if err == nil || !strings.Contains(err.Error(), "max_shells") || !strings.Contains(err.Error(), second.ID+" (build)") {
+		t.Fatalf("limit: %v", err)
+	}
+	// "build" is idle past the host default, "main" keeps forever, and a busy
+	// shell is never expired.
+	st := backend.status[second.ID]
+	st.Idle = 2 * time.Hour
+	backend.status[second.ID] = st
+	st = backend.status[first.ID]
+	st.Idle = 100 * time.Hour
+	backend.status[first.ID] = st
+	list, err := s.List(ctx, "h")
+	if err != nil || len(list) != 1 || list[0].ID != first.ID || list[0].Name != "main" {
+		t.Fatalf("expiry: %+v %v", list, err)
+	}
+	short := time.Minute
+	busy, err := s.Create(ctx, "h", shell.CreateOptions{IdleTimeout: &short})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.status[busy.ID] = shell.Status{IdleTimeout: &short, Idle: time.Hour, Busy: true}
+	if list, err = s.List(ctx, "h"); err != nil || len(list) != 2 {
+		t.Fatalf("busy shell expired: %+v %v", list, err)
+	}
+	for _, bad := range []shell.CreateOptions{{Name: "has space"}, {IdleTimeout: func() *time.Duration { d := -time.Second; return &d }()}} {
+		if _, err := s.Create(ctx, "h", bad); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+}
+
+// runBackend plays a shell that runs whatever Run sends: its screen gets the
+// echoed input and then the output and exit status of the command.
+type runBackend struct {
+	shellBackend
+	screen string
+	output string
+	code   string
+}
+
+func (b *runBackend) Send(_ context.Context, _ host.Host, _ string, input string) error {
+	nonce := strings.TrimSuffix(strings.SplitN(input, "_%s_", 2)[1][:16], "_")
+	b.screen += "$ " + input + "__ASH_BEGIN_" + nonce + "__\n" + b.output + "\n__ASH_END_" + nonce + "_" + b.code + "__\n$ "
+	return nil
+}
+func (b *runBackend) Read(_ context.Context, _ host.Host, _ string, req shell.ReadRequest) (shell.Output, error) {
+	if req.Cursor == "" {
+		return shell.Output{Content: b.screen, Cursor: "0"}, nil
+	}
+	return shell.Output{Content: b.screen, Cursor: "1"}, nil
+}
+
+func TestShellRunReturnsOutputAndExitCode(t *testing.T) {
+	ctx := context.Background()
+	backend := &runBackend{output: "line one\nline two", code: "3"}
+	s := NewShells(host.New(map[string]host.Host{"h": {Policy: policy.Policy{Exec: true}}}), backend)
+	info, err := s.Create(ctx, "h", shell.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Run(ctx, "h", info.ID, "make test", time.Second)
+	if err != nil || r.ExitCode == nil || *r.ExitCode != 3 || r.Output != "line one\nline two" || r.TimedOut {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, err := s.Run(ctx, "h", "sh_"+strings.Repeat("b", 32), "true", time.Second); !errors.Is(err, shell.ErrNotFound) {
+		t.Fatalf("missing shell: %v", err)
+	}
+	backend.status[info.ID] = shell.Status{Busy: true}
+	if _, err := s.Run(ctx, "h", info.ID, "true", time.Second); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("busy shell: %v", err)
+	}
+}
+
+func TestRunResultAfterResyncRepeatsScreen(t *testing.T) {
+	// A partial chunk, then a resynced full snapshot of the same screen.
+	content := "__ASH_BEGIN_abc__\n\n\n$ printf '__ASH_%s_abc__\\n' BEGIN; {\n__ASH_BEGIN_abc__\nout\n\n__ASH_END_abc_4__\n$ "
+	r := runResult(shell.WaitResult{Content: content, Resync: true}, "abc")
+	if r.ExitCode == nil || *r.ExitCode != 4 || r.Output != "out\n" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestRunResultWithoutEndMarker(t *testing.T) {
+	r := runResult(shell.WaitResult{Content: "$ printf ...\n__ASH_BEGIN_abc__\npartial\n\n\n", Cursor: "c", TimedOut: true}, "abc")
+	if r.ExitCode != nil || r.Output != "partial" || r.WaitUntil != "__ASH_END_abc_" || !r.TimedOut {
+		t.Fatalf("%+v", r)
+	}
 }

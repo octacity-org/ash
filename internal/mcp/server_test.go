@@ -32,7 +32,7 @@ func TestToolsAndDeniedExec(t *testing.T) {
 	}
 	defer cs.Close()
 	list, err := cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 18 {
+	if err != nil || len(list.Tools) != 19 {
 		t.Fatalf("%+v %v", list, err)
 	}
 	res, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: "ash_hosts", Arguments: map[string]any{}})
@@ -177,7 +177,7 @@ type persistentBackend struct {
 }
 
 func (b *persistentBackend) Name() string { return "test" }
-func (b *persistentBackend) Create(_ context.Context, _ host.Host, id, cwd string) error {
+func (b *persistentBackend) Create(_ context.Context, _ host.Host, id string, _ shell.CreateOptions) error {
 	b.id = id
 	return nil
 }
@@ -186,6 +186,12 @@ func (b *persistentBackend) List(context.Context, host.Host) ([]string, error) {
 		return []string{}, nil
 	}
 	return []string{b.id}, nil
+}
+func (b *persistentBackend) Statuses(context.Context, host.Host) ([]shell.Status, error) {
+	if b.id == "" {
+		return []shell.Status{}, nil
+	}
+	return []shell.Status{{ID: b.id}}, nil
 }
 func (b *persistentBackend) Send(_ context.Context, _ host.Host, id, input string) error {
 	b.input = input

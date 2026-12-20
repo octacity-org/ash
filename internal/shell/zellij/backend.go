@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -93,9 +94,14 @@ func (b *Backend) live(ctx context.Context, h host.Host, id string) error {
 	}
 	return shell.ErrNotFound
 }
-func (b *Backend) Create(ctx context.Context, h host.Host, id, cwd string) error {
+func (b *Backend) Create(ctx context.Context, h host.Host, id string, opts shell.CreateOptions) error {
 	if err := shell.ValidateID(id); err != nil {
 		return err
+	}
+	if opts.Name != "" {
+		if err := shell.ValidateName(opts.Name); err != nil {
+			return err
+		}
 	}
 	ids, err := b.List(ctx, h)
 	if err != nil {
@@ -113,10 +119,10 @@ ash_dir="$HOME/.cache/ash/shells/` + id + `"
 mkdir -p -- "$HOME/.cache/ash/shells" || exit 1
 mkdir -- "$ash_dir" || exit 1
 ash_started=0
-trap 'if [ "$ash_started" = 0 ]; then rm -f -- "$ash_dir/config.kdl"; rmdir -- "$ash_dir"; fi' EXIT HUP INT TERM
+trap 'if [ "$ash_started" = 0 ]; then rm -f -- "$ash_dir/config.kdl" "$ash_dir/name" "$ash_dir/idle" "$ash_dir/used"; rmdir -- "$ash_dir"; fi' EXIT HUP INT TERM
 printf '%s' ` + sshtransport.QuoteShell("load_plugins {}\nshow_startup_tips false\nshow_release_notes false\nsession_serialization false\nweb_server false\nweb_sharing \"disabled\"\n") + ` > "$ash_dir/config.kdl" || exit 1
-"$zellij_bin" --config "$ash_dir/config.kdl" --layout-string 'layout { pane; }' attach --create-background ` + sshtransport.QuoteShell("ash-"+id) + " || exit 1\nash_started=1"
-	if _, err = b.run(ctx, h, command, cwd); err != nil {
+` + meta(opts) + `"$zellij_bin" --config "$ash_dir/config.kdl" --layout-string 'layout { pane; }' attach --create-background ` + sshtransport.QuoteShell("ash-"+id) + " || exit 1\nash_started=1\n" + touch(id)
+	if _, err = b.run(ctx, h, command, opts.Cwd); err != nil {
 		return err
 	}
 	return b.live(ctx, h, id)
@@ -135,7 +141,7 @@ func (b *Backend) Send(ctx context.Context, h host.Host, id, input string) error
 	if err != nil {
 		return err
 	}
-	_, err = b.run(ctx, h, sessionCommand(id)+"--session "+sshtransport.QuoteShell("ash-"+id)+" action write-chars --pane-id "+pane+" -- "+sshtransport.QuoteShell(input), "")
+	_, err = b.run(ctx, h, touch(id)+sessionCommand(id)+"--session "+sshtransport.QuoteShell("ash-"+id)+" action write-chars --pane-id "+pane+" -- "+sshtransport.QuoteShell(input), "")
 	return err
 }
 func (b *Backend) Read(ctx context.Context, h host.Host, id string, req shell.ReadRequest) (shell.Output, error) {
@@ -143,7 +149,7 @@ func (b *Backend) Read(ctx context.Context, h host.Host, id string, req shell.Re
 	if err != nil {
 		return shell.Output{}, err
 	}
-	r, err := b.run(ctx, h, sessionCommand(id)+"--session "+sshtransport.QuoteShell("ash-"+id)+" action dump-screen --full --pane-id "+pane, "")
+	r, err := b.run(ctx, h, touch(id)+sessionCommand(id)+"--session "+sshtransport.QuoteShell("ash-"+id)+" action dump-screen --full --pane-id "+pane, "")
 	if err != nil {
 		return shell.Output{}, err
 	}
@@ -182,7 +188,8 @@ func (b *Backend) Close(ctx context.Context, h host.Host, id string) error {
 			return err
 		}
 	}
-	_, err = b.run(ctx, h, `rm -f -- "$HOME/.cache/ash/shells/`+id+`/config.kdl" && { [ ! -d "$HOME/.cache/ash/shells/`+id+`" ] || rmdir -- "$HOME/.cache/ash/shells/`+id+`"; }`, "")
+	dir := `"$HOME/.cache/ash/shells/` + id + `/`
+	_, err = b.run(ctx, h, `rm -f -- `+dir+`config.kdl" `+dir+`name" `+dir+`idle" `+dir+`used" && { [ ! -d "$HOME/.cache/ash/shells/`+id+`" ] || rmdir -- "$HOME/.cache/ash/shells/`+id+`"; }`, "")
 	return err
 }
 
@@ -228,6 +235,76 @@ func (b *Backend) terminal(ctx context.Context, h host.Host, id string) (string,
 		return "", shell.ErrNotFound
 	}
 	return found, nil
+}
+
+// meta writes the shell's last use, name and timeout into $ash_dir before the
+// session starts, so a listing never sees the session without them. The last
+// use is written again once the session has started, since starting Zellij
+// can take seconds.
+func meta(opts shell.CreateOptions) string {
+	script := `date +%s > "$ash_dir/used" || exit 1` + "\n"
+	if opts.Name != "" {
+		script += `printf '%s' ` + sshtransport.QuoteShell(opts.Name) + ` > "$ash_dir/name" || exit 1` + "\n"
+	}
+	if opts.IdleTimeout != nil {
+		script += `printf '%s' ` + strconv.FormatInt(int64(*opts.IdleTimeout/time.Second), 10) + ` > "$ash_dir/idle" || exit 1` + "\n"
+	}
+	return script
+}
+
+// touch records that ASH used the shell, in the used file read by Statuses. It
+// runs in the same remote command as the operation.
+func touch(id string) string {
+	return `{ date +%s > "$HOME/.cache/ash/shells/` + id + `/used"; } 2>/dev/null` + "\n"
+}
+
+// Statuses returns live ASH-owned sessions with the name, timeout and last
+// use recorded in each shell's directory. A shell without a used file, such
+// as one created by an older ASH, starts its idle clock now. Zellij does not
+// report output activity or running commands here, so idle time counts ASH
+// use only and Busy is never set.
+func (b *Backend) Statuses(ctx context.Context, h host.Host) ([]shell.Status, error) {
+	ids, err := b.List(ctx, h)
+	if err != nil || len(ids) == 0 {
+		return []shell.Status{}, err
+	}
+	script := `ash_now=$(date +%s)
+printf 'now|%s\n' "$ash_now"
+for ash_id in ` + strings.Join(ids, " ") + `; do
+	ash_dir="$HOME/.cache/ash/shells/$ash_id"
+	[ -s "$ash_dir/used" ] || { printf '%s' "$ash_now" > "$ash_dir/used"; } 2>/dev/null
+	printf 'shell|%s|%s|%s|%s\n' "$ash_id" "$(cat "$ash_dir/name" 2>/dev/null)" "$(cat "$ash_dir/idle" 2>/dev/null)" "$(cat "$ash_dir/used" 2>/dev/null)"
+done
+`
+	r, err := b.run(ctx, h, script, "")
+	if err != nil {
+		return nil, err
+	}
+	var now int64
+	statuses := []shell.Status{}
+	for _, line := range strings.Split(r.Stdout, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		switch {
+		case len(fields) == 2 && fields[0] == "now":
+			if now, err = strconv.ParseInt(fields[1], 10, 64); err != nil {
+				return nil, fmt.Errorf("parse remote time: %w", err)
+			}
+		case len(fields) == 5 && fields[0] == "shell" && shell.ValidateID(fields[1]) == nil:
+			st := shell.Status{ID: fields[1]}
+			if shell.ValidateName(fields[2]) == nil {
+				st.Name = fields[2]
+			}
+			if secs, err := strconv.ParseInt(fields[3], 10, 64); err == nil && secs >= 0 {
+				timeout := time.Duration(secs) * time.Second
+				st.IdleTimeout = &timeout
+			}
+			if used, err := strconv.ParseInt(fields[4], 10, 64); err == nil && now > used {
+				st.Idle = time.Duration(now-used) * time.Second
+			}
+			statuses = append(statuses, st)
+		}
+	}
+	return statuses, nil
 }
 
 func sessionCommand(id string) string {

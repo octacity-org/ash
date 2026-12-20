@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestPolicyValidationAndAuditLog(t *testing.T) {
 	for _, s := range []string{
@@ -32,6 +35,22 @@ func TestShellBackendValidation(t *testing.T) {
 	}
 	if _, err := Parse([]byte("[hosts.x]\naddress='a'\nuser='b'\nshell_backend='screen'\n")); err == nil {
 		t.Fatal("accepted unknown shell_backend")
+	}
+}
+
+func TestShellIdleTimeoutAndMaxShells(t *testing.T) {
+	c, err := Parse([]byte("[hosts.x]\naddress='a'\nuser='b'\n"))
+	if err != nil || c.Hosts["x"].ShellIdle() != time.Hour || c.Hosts["x"].ShellLimit() != 8 {
+		t.Fatalf("defaults: %+v %v", c.Hosts["x"], err)
+	}
+	c, err = Parse([]byte("[hosts.x]\naddress='a'\nuser='b'\nshell_idle_timeout='0'\nmax_shells=3\n"))
+	if err != nil || c.Hosts["x"].ShellIdle() != 0 || c.Hosts["x"].ShellLimit() != 3 {
+		t.Fatalf("explicit: %+v %v", c.Hosts["x"], err)
+	}
+	for _, bad := range []string{"shell_idle_timeout='soon'", "shell_idle_timeout='-1m'", "max_shells=-1", "max_shells=101"} {
+		if _, err := Parse([]byte("[hosts.x]\naddress='a'\nuser='b'\n" + bad + "\n")); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
 	}
 }
 

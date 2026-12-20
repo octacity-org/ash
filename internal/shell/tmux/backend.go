@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +44,91 @@ func (b *Backend) run(ctx context.Context, h host.Host, command, cwd string) (tr
 }
 
 func sessionName(id string) string { return "ash-" + id }
+
+// touch records that ASH used the shell, in the @ash_used session option read
+// by Statuses. It runs in the same remote command as the operation.
+func touch(id string) string {
+	return tmux + "set-option -t " + sshtransport.QuoteShell(sessionName(id)) + ` @ash_used "$(date +%s)" 2>/dev/null` + "\n"
+}
+
+// statusScript prints the remote time, then one line per ASH-owned session:
+// name, @ash_name, @ash_idle, @ash_used, last output time and whether the
+// pane's shell has a child process. A session without @ash_used, such as one
+// created by an older ASH, starts its idle clock now. Without pgrep a session
+// counts as busy, so it is never expired by mistake.
+const statusScript = `ash_now=$(date +%s)
+ash_list=$(` + tmux + `list-sessions -F '#{session_name}|#{@ash_name}|#{@ash_idle}|#{@ash_used}|#{window_activity}|#{pane_pid}') || exit
+printf 'now|%s\n' "$ash_now"
+printf '%s\n' "$ash_list" | while IFS='|' read -r ash_n ash_name ash_idle ash_used ash_act ash_pid; do
+	case $ash_n in ash-sh_*) ;; *) continue ;; esac
+	if [ -z "$ash_used" ]; then
+		ash_used=$ash_now
+		` + tmux + `set-option -t "$ash_n" @ash_used "$ash_used" 2>/dev/null
+	fi
+	ash_busy=1
+	if command -v pgrep >/dev/null 2>&1 && ! pgrep -P "$ash_pid" >/dev/null 2>&1; then ash_busy=0; fi
+	printf 'shell|%s|%s|%s|%s|%s|%s\n' "$ash_n" "$ash_name" "$ash_idle" "$ash_used" "$ash_act" "$ash_busy"
+done
+`
+
+// Statuses returns live ASH-owned sessions with their recorded name and
+// timeout, idle time and whether a command is running.
+func (b *Backend) Statuses(ctx context.Context, h host.Host) ([]shell.Status, error) {
+	r, err := b.run(ctx, h, statusScript, "")
+	if err != nil {
+		var commandErr *commandError
+		if errors.As(err, &commandErr) && r.ExitCode == 1 && noServer(r.Stderr+r.Stdout) {
+			return []shell.Status{}, nil
+		}
+		return nil, err
+	}
+	if r.StdoutTruncated {
+		return nil, fmt.Errorf("tmux session list exceeds output limit")
+	}
+	return parseStatuses(r.Stdout)
+}
+
+func parseStatuses(out string) ([]shell.Status, error) {
+	var now int64
+	statuses := []shell.Status{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "|")
+		switch {
+		case len(fields) == 2 && fields[0] == "now":
+			n, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("parse remote time: %w", err)
+			}
+			now = n
+		case len(fields) == 7 && fields[0] == "shell":
+			id := strings.TrimPrefix(fields[1], "ash-")
+			if shell.ValidateID(id) != nil {
+				continue
+			}
+			st := shell.Status{ID: id, Busy: fields[6] != "0"}
+			if shell.ValidateName(fields[2]) == nil {
+				st.Name = fields[2]
+			}
+			if secs, err := strconv.ParseInt(fields[3], 10, 64); err == nil && secs >= 0 {
+				timeout := time.Duration(secs) * time.Second
+				st.IdleTimeout = &timeout
+			}
+			// The shell was last active at the later of ASH use and output.
+			var last int64
+			for _, field := range fields[4:6] {
+				if t, err := strconv.ParseInt(field, 10, 64); err == nil && t > last {
+					last = t
+				}
+			}
+			if last > 0 && now > last {
+				st.Idle = time.Duration(now-last) * time.Second
+			}
+			statuses = append(statuses, st)
+		}
+	}
+	sort.Slice(statuses, func(i, j int) bool { return statuses[i].ID < statuses[j].ID })
+	return statuses, nil
+}
 
 // List returns live ASH-owned tmux sessions, tolerant of a missing server.
 func (b *Backend) List(ctx context.Context, h host.Host) ([]string, error) {
@@ -93,7 +179,7 @@ func (b *Backend) live(ctx context.Context, h host.Host, id string) error {
 	return shell.ErrNotFound
 }
 
-func (b *Backend) Create(ctx context.Context, h host.Host, id, cwd string) error {
+func (b *Backend) Create(ctx context.Context, h host.Host, id string, opts shell.CreateOptions) error {
 	if err := shell.ValidateID(id); err != nil {
 		return err
 	}
@@ -106,9 +192,21 @@ func (b *Backend) Create(ctx context.Context, h host.Host, id, cwd string) error
 			return fmt.Errorf("shell already exists")
 		}
 	}
-	command := tmux + "new-session -d -s " + sshtransport.QuoteShell(sessionName(id)) + " -x 200 -y 50"
-	if cwd != "" {
-		command += " -c " + expandCwd(cwd)
+	session := sshtransport.QuoteShell(sessionName(id))
+	command := tmux + "new-session -d -s " + session + " -x 200 -y 50"
+	if opts.Cwd != "" {
+		command += " -c " + expandCwd(opts.Cwd)
+	}
+	// One tmux call creates the session and records its options.
+	command += ` \; set-option -t ` + session + ` @ash_used "$(date +%s)"`
+	if opts.Name != "" {
+		if err := shell.ValidateName(opts.Name); err != nil {
+			return err
+		}
+		command += ` \; set-option -t ` + session + ` @ash_name ` + sshtransport.QuoteShell(opts.Name)
+	}
+	if opts.IdleTimeout != nil {
+		command += ` \; set-option -t ` + session + ` @ash_idle ` + strconv.FormatInt(int64(*opts.IdleTimeout/time.Second), 10)
 	}
 	if _, err := b.run(ctx, h, command, ""); err != nil {
 		return err
@@ -129,7 +227,7 @@ func (b *Backend) Send(ctx context.Context, h host.Host, id, input string) error
 	if err := b.live(ctx, h, id); err != nil {
 		return err
 	}
-	_, err := b.run(ctx, h, tmux+"send-keys -t "+sshtransport.QuoteShell(sessionName(id))+" -l -- "+sshtransport.QuoteShell(input), "")
+	_, err := b.run(ctx, h, touch(id)+tmux+"send-keys -t "+sshtransport.QuoteShell(sessionName(id))+" -l -- "+sshtransport.QuoteShell(input), "")
 	return err
 }
 
@@ -137,7 +235,7 @@ func (b *Backend) Read(ctx context.Context, h host.Host, id string, req shell.Re
 	if err := b.live(ctx, h, id); err != nil {
 		return shell.Output{}, err
 	}
-	r, err := b.run(ctx, h, tmux+"capture-pane -p -t "+sshtransport.QuoteShell(sessionName(id))+" -S -", "")
+	r, err := b.run(ctx, h, touch(id)+tmux+"capture-pane -p -t "+sshtransport.QuoteShell(sessionName(id))+" -S -", "")
 	if err != nil {
 		return shell.Output{}, err
 	}

@@ -4,6 +4,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,9 +34,10 @@ const Usage = `Usage:
   ash [--config PATH] remove HOST PATH
   ash [--config PATH] download HOST REMOTE_DIR LOCAL_DIR
   ash [--config PATH] upload HOST LOCAL_DIR REMOTE_DIR
-  ash [--config PATH] shell create HOST [--cwd PATH]
+  ash [--config PATH] shell create HOST [--cwd PATH] [--name NAME] [--idle-timeout DURATION]
   ash [--config PATH] shell list HOST
   ash [--config PATH] shell send HOST ID [INPUT]
+  ash [--config PATH] shell run HOST ID [--timeout 1m] [--json] [--] [COMMAND]
   ash [--config PATH] shell read HOST ID [--cursor VALUE] [--json]
   ash [--config PATH] shell wait HOST ID [--cursor VALUE] [--until TEXT|--regex EXPR] [--timeout 30s] [--json]
   ash [--config PATH] shell close HOST ID
@@ -66,6 +68,10 @@ func Run(ctx context.Context, args []string, s *service.Service, shells *service
 	switch args[0] {
 	case "shell":
 		if err := runShell(ctx, args[1:], shells, in, out, errout); err != nil {
+			var exit shellExit
+			if errors.As(err, &exit) {
+				return exitStatus(exit.code)
+			}
 			return fail(err)
 		}
 		return 0

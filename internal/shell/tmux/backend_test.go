@@ -7,6 +7,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeTransport struct {
@@ -84,7 +85,7 @@ func TestSendQuotesLiteralInputAndBoundsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := f.commands[len(f.commands)-1]
-	if !strings.Contains(last, "send-keys -t 'ash-"+testID+"' -l -- ") || !strings.Contains(last, `'"'"'`) {
+	if !strings.Contains(last, "send-keys -t 'ash-"+testID+"' -l -- ") || !strings.Contains(last, `'"'"'`) || !strings.Contains(last, "@ash_used") {
 		t.Fatal(last)
 	}
 	f = &fakeTransport{}
@@ -99,16 +100,33 @@ func TestCreateUsesNamespaceAndCwd(t *testing.T) {
 		{},                               // new-session
 		{Stdout: "ash-" + testID + "\n"}, // liveness
 	}}
-	if err := New(f).Create(context.Background(), host.Host{}, testID, "~/project ' quoted"); err != nil {
+	idle := 90 * time.Second
+	if err := New(f).Create(context.Background(), host.Host{}, testID, shell.CreateOptions{Cwd: "~/project ' quoted", Name: "main", IdleTimeout: &idle}); err != nil {
 		t.Fatal(err)
 	}
 	create := f.commands[1]
 	if !strings.Contains(create, "new-session -d -s 'ash-"+testID+"'") || !strings.Contains(create, `-c "$HOME"/'project '"'"' quoted'`) {
 		t.Fatal(create)
 	}
+	for _, option := range []string{`@ash_used "$(date +%s)"`, `@ash_name 'main'`, `@ash_idle 90`} {
+		if !strings.Contains(create, ` \; set-option -t 'ash-`+testID+`' `+option) {
+			t.Fatalf("create does not record %s: %s", option, create)
+		}
+	}
+	// A shell without a name or timeout records only its last use.
+	f = &fakeTransport{results: []transport.ExecResult{{}, {}, {Stdout: "ash-" + testID + "\n"}}}
+	if err := New(f).Create(context.Background(), host.Host{}, testID, shell.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.commands[1], "@ash_name") || strings.Contains(f.commands[1], "@ash_idle") {
+		t.Fatal(f.commands[1])
+	}
+	if err := New(&fakeTransport{}).Create(context.Background(), host.Host{}, testID, shell.CreateOptions{Name: "bad name"}); err == nil {
+		t.Fatal("accepted invalid name")
+	}
 	// Duplicate creation is refused.
 	f = &fakeTransport{results: []transport.ExecResult{{Stdout: "ash-" + testID + "\n"}}}
-	if err := New(f).Create(context.Background(), host.Host{}, testID, ""); err == nil {
+	if err := New(f).Create(context.Background(), host.Host{}, testID, shell.CreateOptions{}); err == nil {
 		t.Fatal("duplicate create accepted")
 	}
 }
@@ -122,7 +140,7 @@ func TestReadAndCloseIdempotency(t *testing.T) {
 	if err != nil || output.Content != "screen output\n" {
 		t.Fatalf("%+v %v", output, err)
 	}
-	if !strings.Contains(f.commands[1], "capture-pane -p -t 'ash-"+testID+"' -S -") {
+	if !strings.Contains(f.commands[1], "capture-pane -p -t 'ash-"+testID+"' -S -") || !strings.HasPrefix(f.commands[1], prelude+touch(testID)) {
 		t.Fatal(f.commands[1])
 	}
 	// Closing an already-gone session succeeds after a real liveness query.
@@ -150,5 +168,34 @@ func TestReadCursorReturnsOnlyNewOutput(t *testing.T) {
 	second, err := b.Read(context.Background(), host.Host{}, testID, shell.ReadRequest{Cursor: first.Cursor})
 	if err != nil || second.Content != " second" || second.Resync || second.Cursor == "" {
 		t.Fatalf("second: %+v %v", second, err)
+	}
+}
+
+func TestStatusesReportNameTimeoutIdleAndBusy(t *testing.T) {
+	out := "now|1000\n" +
+		// Used 100s ago, output 40s ago: idle since the later one.
+		"shell|ash-" + testID + "|main|90|900|960|0\n" +
+		// No name, no timeout, running a command.
+		"shell|ash-" + otherID + "|||990||1\n" +
+		"shell|ash-invalid|x||1000||0\n"
+	f := &fakeTransport{result: transport.ExecResult{Stdout: out}}
+	statuses, err := New(f).Statuses(context.Background(), host.Host{})
+	if err != nil || len(statuses) != 2 {
+		t.Fatalf("%+v %v", statuses, err)
+	}
+	first := statuses[0]
+	if first.ID != testID || first.Name != "main" || first.IdleTimeout == nil || *first.IdleTimeout != 90*time.Second || first.Idle != 40*time.Second || first.Busy {
+		t.Fatalf("%+v", first)
+	}
+	second := statuses[1]
+	if second.ID != otherID || second.Name != "" || second.IdleTimeout != nil || second.Idle != 10*time.Second || !second.Busy {
+		t.Fatalf("%+v", second)
+	}
+	if !strings.Contains(f.commands[0], "#{window_activity}") || !strings.Contains(f.commands[0], "pgrep -P") {
+		t.Fatal(f.commands[0])
+	}
+	f = &fakeTransport{result: transport.ExecResult{ExitCode: 1, Stderr: "no server running on /tmp/tmux-1000/ash"}}
+	if statuses, err = New(f).Statuses(context.Background(), host.Host{}); err != nil || len(statuses) != 0 {
+		t.Fatalf("missing server: %+v %v", statuses, err)
 	}
 }

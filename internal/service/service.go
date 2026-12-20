@@ -48,6 +48,10 @@ type HostInfo struct {
 	MaxOutputBytes    int64    `json:"max_output_bytes,omitempty"`
 	MaxStreamBytes    int64    `json:"max_stream_bytes,omitempty"`
 	ForwardTargets    []string `json:"forward_targets,omitempty"`
+	// Shell limits, reported for hosts with exec capability. A zero idle
+	// timeout means idle shells are kept until closed.
+	ShellIdleTimeoutSeconds *int64 `json:"shell_idle_timeout_seconds,omitempty"`
+	MaxShells               int    `json:"max_shells,omitempty"`
 }
 
 func (s *Service) Hosts() []HostInfo {
@@ -74,6 +78,11 @@ func (s *Service) Hosts() []HostInfo {
 			MaxTimeoutSeconds: p.MaxTimeoutSeconds, MaxInputBytes: p.MaxInputBytes, MaxOutputBytes: p.MaxOutputBytes,
 			MaxStreamBytes: p.MaxStreamBytes, ForwardTargets: p.ForwardTargets,
 		})
+		if p.Exec {
+			idle := int64(h.ShellIdle() / time.Second)
+			out[len(out)-1].ShellIdleTimeoutSeconds = &idle
+			out[len(out)-1].MaxShells = h.ShellLimit()
+		}
 	}
 	return out
 }

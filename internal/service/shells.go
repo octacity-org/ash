@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -132,11 +133,42 @@ func (s *ShellService) resolve(ctx context.Context, name string) (host.Host, err
 	return h, nil
 }
 
-func (s *ShellService) info(backend shell.Backend, name, id string) shell.Info {
-	return shell.Info{ID: id, Host: name, Backend: backend.Name()}
+func (s *ShellService) info(backend shell.Backend, name string, st shell.Status) shell.Info {
+	return shell.Info{ID: st.ID, Host: name, Backend: backend.Name(), Name: st.Name}
 }
 
-func (s *ShellService) Create(ctx context.Context, name, cwd string) (info shell.Info, err error) {
+// live returns the host's live shells after closing those idle past their
+// timeout. A shell running a command is never closed for being idle. Each
+// expiry is audited; a shell that fails to close stays listed.
+func (s *ShellService) live(ctx context.Context, h host.Host, backend shell.Backend) ([]shell.Status, error) {
+	statuses, err := backend.Statuses(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	live := make([]shell.Status, 0, len(statuses))
+	for _, st := range statuses {
+		timeout := h.ShellIdle()
+		if st.IdleTimeout != nil {
+			timeout = *st.IdleTimeout
+		}
+		if timeout > 0 && !st.Busy && st.Idle >= timeout {
+			started := time.Now()
+			closeErr := backend.Close(ctx, h, st.ID)
+			s.finish("shell expire", h.Name, started, closeErr, usage{})
+			if closeErr == nil {
+				continue
+			}
+		}
+		live = append(live, st)
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].ID < live[j].ID })
+	return live, nil
+}
+
+// Create starts a shell. With a name, a live shell of that name on the host
+// is returned instead (Reused). A new shell is refused once the host has
+// max_shells live shells.
+func (s *ShellService) Create(ctx context.Context, name string, opts shell.CreateOptions) (info shell.Info, err error) {
 	started := time.Now()
 	defer func() { s.finish("shell create", name, started, err, usage{}) }()
 	h, err := s.resolve(ctx, name)
@@ -147,8 +179,17 @@ func (s *ShellService) Create(ctx context.Context, name, cwd string) (info shell
 	if err != nil {
 		return shell.Info{}, err
 	}
+	cwd := opts.Cwd
 	if strings.ContainsRune(cwd, 0) || !utf8.ValidString(cwd) {
 		return shell.Info{}, fmt.Errorf("cwd must be UTF-8 without NUL")
+	}
+	if opts.Name != "" {
+		if err = shell.ValidateName(opts.Name); err != nil {
+			return shell.Info{}, err
+		}
+	}
+	if opts.IdleTimeout != nil && *opts.IdleTimeout < 0 {
+		return shell.Info{}, fmt.Errorf("idle timeout must not be negative")
 	}
 	var random [16]byte
 	if _, err = rand.Read(random[:]); err != nil {
@@ -169,10 +210,34 @@ func (s *ShellService) Create(ctx context.Context, name, cwd string) (info shell
 			return shell.Info{}, fmt.Errorf("host %q: shell create: %w", name, err)
 		}
 	}
-	if err = backend.Create(ctx, h, id, cwd); err != nil {
+	live, err := s.live(ctx, h, backend)
+	if err != nil {
 		return shell.Info{}, operationError(ctx, name, "shell create", err)
 	}
-	return s.info(backend, name, id), nil
+	if opts.Name != "" {
+		for _, st := range live {
+			if st.Name == opts.Name {
+				info = s.info(backend, name, st)
+				info.Reused = true
+				return info, nil
+			}
+		}
+	}
+	if limit := h.ShellLimit(); len(live) >= limit {
+		open := make([]string, 0, len(live))
+		for _, st := range live {
+			if st.Name != "" {
+				open = append(open, st.ID+" ("+st.Name+")")
+			} else {
+				open = append(open, st.ID)
+			}
+		}
+		return shell.Info{}, fmt.Errorf("host %q: shell create: %d shells are open, the max_shells limit; reuse or close one of: %s", name, len(live), strings.Join(open, ", "))
+	}
+	if err = backend.Create(ctx, h, id, opts); err != nil {
+		return shell.Info{}, operationError(ctx, name, "shell create", err)
+	}
+	return s.info(backend, name, shell.Status{ID: id, Name: opts.Name}), nil
 }
 
 func (s *ShellService) List(ctx context.Context, name string) (out []shell.Info, err error) {
@@ -188,14 +253,13 @@ func (s *ShellService) List(ctx context.Context, name string) (out []shell.Info,
 	}
 	ctx, cancel := context.WithTimeout(ctx, transport.DefaultFileTimeout)
 	defer cancel()
-	ids, err := backend.List(ctx, h)
+	live, err := s.live(ctx, h, backend)
 	if err != nil {
 		return nil, operationError(ctx, name, "shell list", err)
 	}
-	sort.Strings(ids)
-	out = make([]shell.Info, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, s.info(backend, name, id))
+	out = make([]shell.Info, 0, len(live))
+	for _, st := range live {
+		out = append(out, s.info(backend, name, st))
 	}
 	return out, nil
 }
@@ -316,6 +380,7 @@ func (s *ShellService) Wait(ctx context.Context, name, id string, req shell.Wait
 			return shell.WaitResult{}, fmt.Errorf("invalid regex: %w", err)
 		}
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
@@ -325,6 +390,13 @@ func (s *ShellService) Wait(ctx context.Context, name, id string, req shell.Wait
 	for {
 		output, readErr := backend.Read(ctx, h, id, shell.ReadRequest{Cursor: result.Cursor})
 		if readErr != nil {
+			// The wait's own deadline interrupting a read is a timeout, not
+			// a failure.
+			if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+				result.TimedOut = true
+				result.Content = string(accumulated)
+				return result, nil
+			}
 			return result, operationError(ctx, name, "shell wait", readErr)
 		}
 		result.Cursor = output.Cursor
@@ -399,4 +471,119 @@ func (s *ShellService) Close(ctx context.Context, name, id string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, transport.DefaultFileTimeout)
 	defer cancel()
 	return operationError(ctx, name, "shell close", backend.Close(ctx, h, id))
+}
+
+// DefaultRunTimeout is how long Run waits for a command when no timeout is
+// given.
+const DefaultRunTimeout = time.Minute
+
+// Run sends a command to a shell and waits for it to finish, returning its
+// output and exit status. The command runs in the shell's current directory
+// and environment and can change them for later commands. It is sent as
+//
+//	printf '__ASH_%s_<nonce>__\n' BEGIN; {
+//	<command>
+//	}; printf '\n__ASH_%s_<nonce>_%s__\n' END "$?"
+//
+// so the markers appear only in what the shell prints, never in the echoed
+// input. This needs a POSIX-compatible shell such as sh, bash or zsh. A shell
+// already running a command is refused where the backend can tell. If the
+// timeout passes first, the command keeps running and the result says how to
+// wait for it.
+func (s *ShellService) Run(ctx context.Context, name, id, command string, timeout time.Duration) (shell.RunResult, error) {
+	h, err := s.resolve(ctx, name)
+	if err != nil {
+		return shell.RunResult{}, err
+	}
+	backend, err := s.backendFor(h)
+	if err != nil {
+		return shell.RunResult{}, err
+	}
+	if err = shell.ValidateID(id); err != nil {
+		return shell.RunResult{}, err
+	}
+	if strings.TrimSpace(command) == "" {
+		return shell.RunResult{}, fmt.Errorf("command must not be empty")
+	}
+	if !utf8.ValidString(command) || strings.ContainsRune(command, 0) {
+		return shell.RunResult{}, fmt.Errorf("command must be UTF-8 without NUL")
+	}
+	if timeout == 0 {
+		timeout = DefaultRunTimeout
+	}
+	if timeout < 0 || timeout > MaxWaitTimeout {
+		return shell.RunResult{}, fmt.Errorf("timeout must be positive and at most %s", MaxWaitTimeout)
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, transport.DefaultFileTimeout)
+	statuses, err := backend.Statuses(statusCtx, h)
+	cancel()
+	if err != nil {
+		return shell.RunResult{}, operationError(ctx, name, "shell run", err)
+	}
+	found := false
+	for _, st := range statuses {
+		if st.ID != id {
+			continue
+		}
+		if st.Busy {
+			return shell.RunResult{}, fmt.Errorf("host %q: shell run: shell %s is busy running a command", name, id)
+		}
+		found = true
+	}
+	if !found {
+		return shell.RunResult{}, operationError(ctx, name, "shell run", shell.ErrNotFound)
+	}
+	var random [8]byte
+	if _, err = rand.Read(random[:]); err != nil {
+		return shell.RunResult{}, err
+	}
+	nonce := hex.EncodeToString(random[:])
+	input := "printf '__ASH_%s_" + nonce + "__\\n' BEGIN; {\n" + command + "\n}; printf '\\n__ASH_%s_" + nonce + "_%s__\\n' END \"$?\"\n"
+	cursor, err := s.SendWithCursor(ctx, name, id, input)
+	if err != nil {
+		return shell.RunResult{}, err
+	}
+	wait, err := s.Wait(ctx, name, id, shell.WaitRequest{Cursor: cursor, Regex: "__ASH_END_" + nonce + "_[0-9]+__", Timeout: timeout})
+	if err != nil {
+		return shell.RunResult{}, err
+	}
+	return runResult(wait, nonce), nil
+}
+
+// runResult extracts the command's output between the markers Run prints and
+// its exit status from the end marker. The wait output can repeat the screen
+// after a resync, so the output starts at the last begin marker before the
+// end marker.
+func runResult(w shell.WaitResult, nonce string) shell.RunResult {
+	r := shell.RunResult{Cursor: w.Cursor, TimedOut: w.TimedOut, Truncated: w.Truncated, Resync: w.Resync}
+	out := w.Content
+	end := "__ASH_END_" + nonce + "_"
+	stop := strings.Index(out, end)
+	if stop < 0 {
+		stop = len(out)
+	}
+	if i := strings.LastIndex(out[:stop], "__ASH_BEGIN_"+nonce+"__"); i >= 0 {
+		out = out[i:]
+		if j := strings.IndexByte(out, '\n'); j >= 0 {
+			out = out[j+1:]
+		} else {
+			out = ""
+		}
+	}
+	if j := strings.Index(out, end); j >= 0 {
+		rest := out[j+len(end):]
+		if k := strings.Index(rest, "__"); k > 0 {
+			if code, err := strconv.Atoi(rest[:k]); err == nil {
+				r.ExitCode = &code
+			}
+		}
+		out = strings.TrimSuffix(out[:j], "\n")
+	} else {
+		// The command is still running: blank lines after its output are
+		// the rest of the terminal screen.
+		out = strings.TrimRight(out, "\n")
+		r.WaitUntil = end
+	}
+	r.Output = out
+	return r
 }
