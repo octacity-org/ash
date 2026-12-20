@@ -123,18 +123,24 @@ func (c *rawClient) pollTask(id string) map[string]any {
 	return nil
 }
 
-// gateTransport blocks Exec until released or canceled.
+// gateTransport blocks Exec until released or canceled. entered receives a
+// value once Exec has started.
 type gateTransport struct {
 	transport.Transport
 	release  chan struct{}
 	canceled chan struct{}
+	entered  chan struct{}
 }
 
 func newGateTransport() *gateTransport {
-	return &gateTransport{release: make(chan struct{}), canceled: make(chan struct{})}
+	return &gateTransport{release: make(chan struct{}), canceled: make(chan struct{}), entered: make(chan struct{}, 1)}
 }
 
 func (g *gateTransport) Exec(ctx context.Context, _ host.Host, _ transport.ExecRequest) (transport.ExecResult, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
 	select {
 	case <-g.release:
 		return transport.ExecResult{Stdout: "done\n"}, nil
@@ -214,6 +220,13 @@ func TestTaskCancelStopsTheCall(t *testing.T) {
 	c := newRawClient(t, execServer(tr, policy.Policy{Exec: true}))
 	created := c.mustCall("tools/call", true, map[string]any{"name": "ash_exec", "arguments": map[string]any{"host": "h", "command": "sleep 100"}})
 	id := created["taskId"].(string)
+	// Cancel once the call is running remotely; a cancel before that stops
+	// the call before it reaches the transport at all.
+	select {
+	case <-tr.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call never reached the transport")
+	}
 	if ack := c.mustCall("tasks/cancel", true, map[string]any{"taskId": id}); ack["resultType"] != "complete" {
 		t.Fatalf("cancel ack: %+v", ack)
 	}
